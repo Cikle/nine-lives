@@ -41,7 +41,7 @@ const PRESETS = ['strict', 'balanced', 'relaxed'];
 const MODES = ['off', 'warn', 'ask', 'block'];
 // A project file may lower these only as far as "ask"; user file and env may switch them off.
 const FLOOR = new Set(['secret-read', 'env-dump', 'secret-scan', 'rm-rf', 'repo-delete', 'merge-admin']);
-const KEYS = ['preset', 'rules', 'protectedBranches', 'allowCommands', 'secretFiles', 'ignorePaths', 'off'];
+const KEYS = ['preset', 'rules', 'protectedBranches', 'allowCommands', 'secretFiles', 'ignorePaths', 'off', 'warnOnce'];
 const list = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
 
 // ---------- config ----------
@@ -106,6 +106,9 @@ function cleanLayer(data, label, warn) { // keeps the valid keys, warns about th
     if (!Array.isArray(data.allowCommands) || !data.allowCommands.every(okEntry)) bad('"allowCommands" must be a list of strings or {"pattern": "...", "note": "..."} objects; ignored');
     else out.allowCommands = data.allowCommands.map((x) => (typeof x === 'string' ? { pattern: x } : x));
   }
+  if (data.warnOnce !== undefined) {
+    if (typeof data.warnOnce === 'boolean') out.warnOnce = data.warnOnce; else bad('"warnOnce" must be true or false; ignored');
+  }
   return out;
 }
 
@@ -129,10 +132,11 @@ function loadConfig(root) {
   if (e.NINE_LIVES_PRESET) { if (PRESETS.includes(e.NINE_LIVES_PRESET)) envData.preset = e.NINE_LIVES_PRESET; else warn('nine-lives: NINE_LIVES_PRESET must be strict, balanced or relaxed; ignored'); }
   if (e.NINE_LIVES_OFF) envData.off = list(e.NINE_LIVES_OFF);
   if (e.NINE_LIVES_PROTECTED) envData.protectedBranches = list(e.NINE_LIVES_PROTECTED);
+  if (e.NINE_LIVES_WARN_ONCE) envData.warnOnce = !/^(0|false|off|no)$/i.test(e.NINE_LIVES_WARN_ONCE);
   layers.push({ src: 'env', project: false, data: envData, name: 'environment' });
 
   const cfg = { preset: { v: 'balanced', src: 'default' }, protectedBranches: { v: ['main', 'master'], src: 'default' },
-    rules: {}, allowCommands: [], secretFiles: [], ignorePaths: [], warnings };
+    warnOnce: { v: true, src: 'default' }, rules: {}, allowCommands: [], secretFiles: [], ignorePaths: [], warnings };
   layers.forEach((l) => { if (l.data.preset) cfg.preset = { v: l.data.preset, src: l.src }; });
   const pi = 1 + PRESETS.indexOf(cfg.preset.v);
   Object.keys(RULES).forEach((id) => { cfg.rules[id] = { level: RULES[id][pi], src: `preset ${cfg.preset.v}${cfg.preset.src === 'default' ? ' (default)' : ''}` }; });
@@ -148,6 +152,7 @@ function loadConfig(root) {
       else if (RULES[id]) setRule(l, id, 'off');
     });
     if (l.data.protectedBranches) cfg.protectedBranches = { v: l.data.protectedBranches, src: l.src };
+    if (l.data.warnOnce !== undefined) cfg.warnOnce = { v: l.data.warnOnce, src: l.src };
     (l.data.allowCommands || []).forEach((e) => {
       try { cfg.allowCommands.push({ pat: e.pattern, note: e.note || '', src: l.src, project: l.project, test: cmdMatcher(e.pattern) }); } catch (x) { warn(`nine-lives: ${l.name}: allowCommands entry ${JSON.stringify(e.pattern)} is not a valid regex; ignored`); }
     });
@@ -630,9 +635,22 @@ function offLine(h) { // the last line of every block/ask message: how to switch
   return `To change this: ${parts.join(', ')}.`;
 }
 
-function emit(hits, warnings) {
+// warnOnce: drop warn rules already shown in this session. Any state-file error -> warn as before.
+function unseenWarns(warns, sessionId) {
+  const sid = String(sessionId || '').replace(/[^A-Za-z0-9_-]/g, '');
+  if (!sid || !warns.length) return warns;
+  const f = path.join(os.tmpdir(), 'nine-lives-warned-' + sid + '.json');
+  let seen = [];
+  try { const d = JSON.parse(fs.readFileSync(f, 'utf8')); if (Array.isArray(d)) seen = d; } catch (e) { /* none yet or corrupt */ }
+  const fresh = warns.filter((h) => !seen.includes(h.id));
+  if (fresh.length) try { fs.writeFileSync(f, JSON.stringify([...new Set([...seen, ...fresh.map((h) => h.id)])])); } catch (e) { /* ignore */ }
+  return fresh;
+}
+
+function emit(hits, warnings, sessionId) {
   const lvl = (l) => hits.filter((h) => h.level === l);
-  const blocks = lvl('block'); const asks = lvl('ask'); const warns = lvl('warn');
+  const blocks = lvl('block'); const asks = lvl('ask');
+  const warns = blocks.length || asks.length ? [] : unseenWarns(lvl('warn'), sessionId);
   const pre = warnings.length ? warnings.join('\n') + '\n\n' : '';
   const out = (o) => process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...o } }));
   const next = (h) => (h.level === 'block'
@@ -661,6 +679,7 @@ function showConfig(cfg, root) {
   const L = [`nine-lives: active configuration for ${root}`, ''];
   L.push(`preset: ${cfg.preset.v}   (from ${cfg.preset.src})`);
   L.push(`protectedBranches: ${cfg.protectedBranches.v.join(', ')}   (from ${cfg.protectedBranches.src})`);
+  L.push(`warnOnce: ${cfg.warnOnce.v}   (from ${cfg.warnOnce.src})`);
   const lst = (n, a) => L.push(`${n}: ${a.length ? a.map((x) => `${x.pat} [${x.src}]`).join(', ') : '(none)'}`);
   lst('secretFiles', cfg.secretFiles); lst('ignorePaths', cfg.ignorePaths);
   L.push('', 'Remembered allowances (allowCommands):');
@@ -671,7 +690,7 @@ function showConfig(cfg, root) {
   L.push('Forget one: /nine-lives forget <rule or exact pattern>  (add --user for the user file).');
   L.push('', 'rule              mode    source');
   Object.keys(RULES).forEach((id) => L.push(`${id.padEnd(17)} ${cfg.rules[id].level.padEnd(7)} ${cfg.rules[id].src}`));
-  L.push('', 'Files, low to high priority: ~/.claude/nine-lives.json, .nine-lives.json (old), .claude/nine-lives.json, environment (NINE_LIVES_PRESET, NINE_LIVES_OFF, NINE_LIVES_PROTECTED).',
+  L.push('', 'Files, low to high priority: ~/.claude/nine-lives.json, .nine-lives.json (old), .claude/nine-lives.json, environment (NINE_LIVES_PRESET, NINE_LIVES_OFF, NINE_LIVES_PROTECTED, NINE_LIVES_WARN_ONCE).',
     'Modes: off | warn | ask | block. Example: {"rules":{"force-push":"off"}}. Why a rule exists: /nine-lives why <rule>.');
   cfg.warnings.forEach((w) => L.push('', w));
   return L.join('\n');
@@ -743,7 +762,7 @@ function main() {
     g.analyzeString(ti.command, { cwd }, 0);
     g.checkConfigCommand(ti.command);
   }
-  emit(g.hits, freshWarnings(g.cfg.warnings, projectRoot(cwd)));
+  emit(g.hits, freshWarnings(g.cfg.warnings, projectRoot(cwd)), g.cfg.warnOnce.v && input.session_id);
 }
 
 if (require.main === module) {

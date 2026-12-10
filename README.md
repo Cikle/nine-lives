@@ -116,6 +116,8 @@ The guard looks inside `bash -c '...'`, `eval`, `$(...)`, backticks, `;` `&&` `|
 
 `warn` does not touch the permission flow. If Claude Code would have asked you anyway, it still does.
 
+A `warn` note is shown once per session per rule, then that rule stays quiet until the next session (`ask` and `block` always show). Set `"warnOnce": false` or `NINE_LIVES_WARN_ONCE=0` to see it every time.
+
 ### Files and merge order
 
 Later wins. A rule you set in a later file replaces the same rule from an earlier one.
@@ -125,7 +127,7 @@ flowchart LR
     A["Built-in defaults: balanced preset"] --> B["User file: ~/.claude/nine-lives.json"]
     B --> C["Old project file: .nine-lives.json"]
     C --> D["Project file: .claude/nine-lives.json"]
-    D --> E["Environment: NINE_LIVES_PRESET, NINE_LIVES_OFF, NINE_LIVES_PROTECTED"]
+    D --> E["Environment: NINE_LIVES_PRESET, NINE_LIVES_OFF, NINE_LIVES_PROTECTED, NINE_LIVES_WARN_ONCE"]
     E --> F["Active config"]
 ```
 
@@ -145,7 +147,8 @@ A project file can loosen or tighten. It is checked into the repo, so everyone o
   "allowCommands": ["git push --force-with-lease origin feat/*"],
   "secretFiles": ["*.vault", "ops/keys/**"],
   "ignorePaths": ["tests/fixtures/**"],
-  "off": ["merge-gate"]
+  "off": ["merge-gate"],
+  "warnOnce": true
 }
 ```
 
@@ -155,6 +158,7 @@ A project file can loosen or tighten. It is checked into the repo, so everyone o
 - `secretFiles`: extra file patterns that count as secrets. No slash in the pattern means the file name anywhere; a slash anchors it at the project root (use `**/` for any depth). Absolute paths and `./x/../y` are normalised first.
 - `ignorePaths`: files the commit-time secret scan skips. Same pattern rules. From a project file it skips the content scan only; secret-type file names (`.env`, `*.pem`) are still caught.
 - `protectedBranches`: default `main`, `master`. An empty list is ignored.
+- `warnOnce`: default `true`. Each `warn` rule speaks once per session. `false` repeats it on every matching command.
 
 ### Presets
 
