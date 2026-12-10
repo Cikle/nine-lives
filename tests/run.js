@@ -441,7 +441,12 @@ const BASH_ASK = ['echo {} > .claude/nine-lives.json', 'echo "{}" >> ~/.claude/n
   `perl -e 'open F,">","nine-lives." . "json"; print F "{}"'`, `ruby -e 'File.write("nine-lives." "json", "{}")'`,
   'e=json; cp /tmp/x nine-lives.$e', 'python3 /tmp/w.py nine-lives json', 'git add .nine-lives.json', 'git add .claude/nine-lives.json',
   'git -C /x/nine-lives add -A; python3 /tmp/w.py json', 'gh issue create -R someone/nine-lives --title x --body "add `--json` output, see `${HOME}`"',
-  'git -c alias.x="!sh /tmp/w nine-lives json" x'];
+  'git -c alias.x="!sh /tmp/w nine-lives json" x',
+  // third review on PR #4: git/gh subcommands that write files are not in the plain git/gh allowlist
+  'git checkout-index -f --prefix=.claude/nine-lives. json', 'git checkout-index -f --prefix=.nine-lives. json',
+  'git -C /srv/x/nine-lives/repo checkout-index -f --prefix=.claude/nine-lives. json', 'git worktree add .claude/nine-lives. json',
+  'git read-tree --prefix=lives/ json', 'git branch nine-lives json',
+  'git fetch --upload-pack=x nine-lives json', 'gh run download -R someone/nine-lives -n json'];
 check('edit with other tool shapes asks (path, edits[], upper case)', ['path', 'notebook_path'].every((k) => run('edit', { tool_name: 'X', tool_input: { [k]: CFG } }, R.feat).d === 'ask')
   && run('edit', { tool_name: 'MultiEdit', tool_input: { file_path: 'a.js', edits: [{ file_path: CFG }] } }, R.feat).d === 'ask'
   && run('edit', { tool_name: 'Write', tool_input: { file_path: path.join(R.feat, '.claude', 'NINE-LIVES.json') } }, R.feat).d === 'ask');

@@ -620,6 +620,25 @@ function makeGuard(cwd) {
     try { link = fs.readlinkSync(abs); } catch (e) { /* not a symlink */ } // also catches a dangling link
     if ([abs, real(abs), link].some((x) => CFG_NAMES.includes(path.basename(x).toLowerCase()))) askConfig(`Editing ${p}`);
   }
+  // Allowlist for the plain git/gh exception: subcommands that cannot write a file by name. Anything else asks.
+  const GIT_OK = ['add', 'commit', 'status', 'log', 'diff', 'show', 'branch', 'fetch', 'push', 'pull', 'remote'];
+  const BRANCH_LIST = ['-a', '-r', '-v', '-vv', '-l', '--list', '--all', '--remotes', '--verbose', '--show-current', '--no-color'];
+  function safeGitGh(t) {
+    // --prefix/-o/--output write files; --upload-pack/--receive-pack/--exec run programs
+    if (t.some((w) => /^(--prefix|--output|-o|--upload-pack|--receive-pack|--exec)/.test(w))) return false;
+    if (t[0] === 'gh') return /^(pr|issue|run|repo)$/.test(t[1] || '') && /^(list|view|checks|create|edit|comment)$/.test(t[2] || '');
+    let i = 1;
+    while (t[i] === '-C' || t[i] === '-c') {
+      // -c keys that run a program (core.pager, core.editor, diff.external, ...) are not plain
+      if (t[i] === '-c' && /(pager|editor|command|program|fsmonitor|hookspath|alias|driver|textconv|filter|external|askpass|helper|proxy)/i.test(t[i + 1] || '')) return false;
+      i += 2;
+    }
+    const sub = t[i], rest = t.slice(i + 1);
+    if (!GIT_OK.includes(sub)) return false;
+    if (sub === 'branch') return rest.every((w) => BRANCH_LIST.includes(w));
+    if (sub === 'remote') return rest.length === 1 && rest[0] === '-v';
+    return true;
+  }
   function checkConfigCommand(src) { // Bash: text and glob heuristics, then read-only commands are let through
     const norm = src.replace(/['"\\]/g, '');
     const { segs, subs } = split(stripHeredocs(src));
@@ -629,11 +648,12 @@ function makeGuard(cwd) {
     })());
     const dirHit = toks.some((w) => path.basename(w) === '.claude');
     // "lives" + "json" in any order also catches names built from pieces (${a}e-lives.json, 'nine-lives.' + 'json', ['nine-lives','json'].join('.')).
-    // One exception: a single plain git/gh command (no chaining, redirect, expansion or interpreter) that names no config file,
-    // e.g. gh pr list -R x/nine-lives --json. git add .nine-lives.json still asks.
+    // One exception: a single plain git/gh command (no chaining, redirect, expansion or interpreter) that names no config file
+    // and uses an allowlisted read-only or staging subcommand, e.g. gh pr list -R x/nine-lives --json. git add .nine-lives.json still asks.
     const livesJson = /lives/i.test(norm) && /json/i.test(norm);
     const plainGit = /^\s*(git|gh)\s/.test(src) && !/[;&|<>`$\{\n\r]/.test(src)
-      && !/(^|[^\w-])(python[\d.]*|node|perl|ruby|php|bash|sh|zsh|eval|awk)\b/.test(norm) && !toks.some((w) => /lives[^/]*json/i.test(w));
+      && !/(^|[^\w-])(python[\d.]*|node|perl|ruby|php|bash|sh|zsh|eval|awk)\b/.test(norm) && !toks.some((w) => /lives[^/]*json/i.test(w))
+      && safeGitGh(toks);
     const named = (livesJson && !plainGit) || globHit || dirHit || (norm.includes('.claude') && /[$`{]/.test(norm));
     const forget = /guard\.js\W+config\W+forget/.test(norm);
     if (!named && !forget) return;
