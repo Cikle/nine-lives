@@ -572,7 +572,9 @@ function makeGuard(cwd) {
     if (cmd === 'git') { gitCmd(args, ctx); return; }
     if (cmd === 'gh') { ghCmd(args); return; }
     if (cmd === 'rm') { rmCmd(args, ctx.cwd); return; }
-    if (cmd === 'killall' || (cmd === 'pkill' && args.some((a) => !a.startsWith('-')))) {
+    // pkill: the value after -u/-g/-P/... is an option value, not a pattern (pkill -u bob kills by user only)
+    const pkillPattern = () => args.some((a, i) => !a.startsWith('-') && !/^(-[gGPstuUFd]|--(signal|euid|uid|group|pgroup|parent|session|terminal|pidfile|ns|nslist|delimiter))$/.test(args[i - 1] || ''));
+    if (cmd === 'killall' || (cmd === 'pkill' && pkillPattern())) {
       hit('pkill-pattern', 'ask', `\`${cmd}\` matches every process whose command line contains the text and can kill unrelated jobs.`,
         'Find the PID (`pgrep -af <name>`), then `kill <PID>`.');
       return;
@@ -627,10 +629,11 @@ function makeGuard(cwd) {
     })());
     const dirHit = toks.some((w) => path.basename(w) === '.claude');
     // "lives…json" inside one file name catches names built from pieces (${a}e-lives.json, nin{e}-lives.json, $(echo ne)-lives.json).
-    // "lives" apart from the file name counts only with a *.json word and $ ` { (a name put together at run time,
-    // e.g. b=lives; echo > .$a-$b.json), so a repo path with "nine-lives" plus `--json` or plain text is not a config edit.
+    // "lives" apart from the file name counts only with ".json" and $ ` { + or an interpreter (a name put together at run time,
+    // e.g. b=lives; echo > .$a-$b.json or open(a+'.json')), so a repo path with "nine-lives" plus `--json` or plain text is not a config edit.
     const fileHit = toks.some((w) => /lives[^/]*json/i.test(w));
-    const builtHit = /lives/i.test(norm) && toks.some((w) => /\.json$/i.test(w)) && /[$`{]/.test(norm);
+    const builtHit = /lives/i.test(norm) && /\.json/i.test(norm)
+      && (/[$`{+]/.test(norm) || /(^|[\s;|&(/])(python[\d.]*|node|perl|ruby|php|bash|sh|zsh|eval|awk)\b/.test(norm));
     const named = fileHit || builtHit || globHit || dirHit || (norm.includes('.claude') && /[$`{]/.test(norm));
     const forget = /guard\.js\W+config\W+forget/.test(norm);
     if (!named && !forget) return;
@@ -705,6 +708,7 @@ const logFile = () => path.join(os.homedir(), '.claude', 'nine-lives.log');
 function redact(s) { // key formats -> [redacted], secret-type paths -> [secret-path]; then the first 80 characters
   let x = String(s);
   SECRET_PATTERNS.forEach(([, re]) => { x = x.replace(re, '[redacted]'); });
+  x = x.replace(/\b(Bearer|Basic|token)\s+[^\s'"]+/gi, '$1 [redacted]').replace(/(Authorization:\s*)(?!Bearer|Basic|token)[^\s'"]+/gi, '$1[redacted]');
   x = x.split(/(\s+)/).map((w) => (w.trim() && isSecretPath(w.replace(/^['"]+|['"]+$/g, '')) ? '[secret-path]' : w)).join('');
   return x.replace(/\s+/g, ' ').slice(0, 80);
 }

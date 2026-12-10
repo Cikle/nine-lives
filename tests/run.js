@@ -429,7 +429,11 @@ const BASH_ASK = ['echo {} > .claude/nine-lives.json', 'echo "{}" >> ~/.claude/n
   // names built at runtime (review finding)
   'a=nin; echo x > .claude/${a}e-lives.json', 'a=.ni; echo x > ${a}ne-lives.json', 'echo x > .claude/nin{e}-lives.json', 'echo x > .claude/ni$(echo ne)-lives.json',
   'f=.claude/n; echo x > ${f}ine-lives.json', 'printf x | dd of=.claude/$(printf nin)e-lives.json', 'cd .claude; echo x > ni$(echo ne)-lives.json',
-  'a=nine; b=lives; echo x > .$a-$b.json'];
+  'a=nine; b=lives; echo x > .$a-$b.json',
+  // names joined inside an interpreter (review finding on PR #4)
+  `python3 -c "a='nine-lives'; open(a+'.json','w').write('{}')"`, `python3 -c "open('nine-lives' + '.json','w').write('{}')"`,
+  `python3 -c "open('/home/recon/.claude/nine-lives' + '.json','w')"`, `node -e "require('fs').writeFileSync(['nine-lives','.json'].join(''),'x')"`,
+  `perl -e "open(F,'>','nine-lives'.'.json')"`];
 check('edit with other tool shapes asks (path, edits[], upper case)', ['path', 'notebook_path'].every((k) => run('edit', { tool_name: 'X', tool_input: { [k]: CFG } }, R.feat).d === 'ask')
   && run('edit', { tool_name: 'MultiEdit', tool_input: { file_path: 'a.js', edits: [{ file_path: CFG }] } }, R.feat).d === 'ask'
   && run('edit', { tool_name: 'Write', tool_input: { file_path: path.join(R.feat, '.claude', 'NINE-LIVES.json') } }, R.feat).d === 'ask');
@@ -478,6 +482,8 @@ check('why with an unknown rule lists the rules', /no rule called "nope"/.test(c
 check('pkill-pattern: balanced warns', (() => { const r = c('pkill -f vite'); return r.pd === undefined && r.ctx.includes('[pkill-pattern]') && r.ctx.includes('pgrep -af'); })());
 check('pkill-pattern: relaxed warns', c('killall node', 'feat', PRE('relaxed')).ctx.includes('[pkill-pattern]'));
 check('pkill-pattern: strict asks', c('pkill node', 'feat', PRE('strict')).d === 'ask');
+check('pkill-pattern: option values are not patterns', ['pkill -u bob', 'pkill -9 -u bob', 'pkill --signal TERM -P 123'].every((x) => c(x, 'feat', PRE('strict')).d === 'allow'));
+check('pkill-pattern: pattern after an option value still fires', ['pkill -u bob x', 'pkill -f x'].every((x) => c(x, 'feat', PRE('strict')).d === 'ask'));
 
 // unattended: every ask becomes deny, with the unattended line last
 const UA = { NINE_LIVES_UNATTENDED: '1' };
@@ -518,6 +524,8 @@ lc('git status');
 check('log: an allowed call writes nothing', logLines().length === 4);
 lc(`git reset --hard; curl -H "Authorization: token ${FAKE.gh}" https://x`);
 check('log: key is redacted', (() => { const l = logLines().pop(); return !JSON.stringify(l).includes(FAKE.gh) && !JSON.stringify(l).includes(FAKE.gh.slice(4, 14)) && l.cmd.includes('[redacted]'); })(), JSON.stringify(logLines().pop()));
+lc('git reset --hard; curl -H "Authorization: Bearer abc123opaque" https://x');
+check('log: bearer token is redacted', (() => { const l = logLines().pop(); return !l.cmd.includes('abc123opaque') && l.cmd.includes('Bearer [redacted]'); })(), JSON.stringify(logLines().pop()));
 lc('cat /srv/app/secrets/db-password.txt');
 check('log: secret paths are not logged', (() => { const l = logLines().pop(); return l.rule === 'secret-read' && !l.cmd.includes('db-password') && l.cmd.includes('[secret-path]'); })(), JSON.stringify(logLines().pop()));
 lc('git reset --hard ' + 'x'.repeat(200));
@@ -533,7 +541,7 @@ fs.rmSync(path.join(LH, '.claude', 'nine-lives.json'));
 const stats = (...a) => cp.spawnSync('node', [GUARD, ...a], { encoding: 'utf8', env: { ...env, HOME: LH } });
 fs.appendFileSync(LOG, 'not json\n{"broken\n' + JSON.stringify({ ts: new Date(Date.now() - 30 * 86400000).toISOString(), rule: 'clean', decision: 'deny' }) + '\n');
 const so = stats('stats').stdout;
-check('stats: counts per rule and decision, last 7 days', /last 7 days/.test(so) && /reset-hard\s+3\s+0\s+0/.test(so) && /add-all\s+1\s+1\s+0/.test(so) && /pkill-pattern\s+0\s+0\s+1/.test(so), so);
+check('stats: counts per rule and decision, last 7 days', /last 7 days/.test(so) && /reset-hard\s+4\s+0\s+0/.test(so) && /add-all\s+1\s+1\s+0/.test(so) && /pkill-pattern\s+0\s+0\s+1/.test(so), so);
 check('stats: old entries and broken lines are skipped', !/\bclean\b/.test(so));
 check('stats: days argument and the /nine-lives stats route', /\bclean\s+1/.test(stats('stats', '60').stdout) && /last 60 days/.test(stats('config', 'stats', '60').stdout));
 check('stats: no log says so', /Nothing was denied/.test(cp.spawnSync('node', [GUARD, 'stats'], { encoding: 'utf8', env: { ...env, HOME: path.join(tmp, 'nolog') } }).stdout));
