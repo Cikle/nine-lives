@@ -1,6 +1,6 @@
 ---
-description: Show the active nine-lives rules, remembered allowances and where each setting comes from. "/nine-lives why <rule>" explains one rule. "/nine-lives forget <rule or pattern>" restores the default.
-argument-hint: "[why <rule> | forget <rule or exact pattern> [--user]]"
+description: Show the active nine-lives rules, remembered allowances and where each setting comes from. "/nine-lives why <rule>" explains one rule. "/nine-lives forget <rule or pattern>" restores the default. "/nine-lives stats [days]" counts denies, asks and warnings per rule.
+argument-hint: "[why <rule> | forget <rule or exact pattern> [--user] | stats [days]]"
 allowed-tools: Bash(node:*)
 ---
 

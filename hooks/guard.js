@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // nine-lives guard: PreToolUse hook for Claude Code. No dependencies.
 // Usage: guard.js bash   (Bash tool)   |   guard.js read   (Read / Grep tools)
-//        guard.js config [why <rule>]   (what the /nine-lives command prints)
+//        guard.js config [why <rule>]   (what the /nine-lives command prints)   |   guard.js stats [days]
 // Reads the hook JSON from stdin. Prints a PreToolUse decision JSON (deny / ask) or a warning as context.
 // Fails open: if the input cannot be parsed or the guard crashes, it allows the call.
 // Config: see README. Rule ids, default modes per preset and reasons live in RULES below.
@@ -36,12 +36,13 @@ const RULES = {
   'merge-admin': ['--admin merges past failing checks and missing reviews.', 'block', 'block', 'block'],
   'repo-delete': ['Deleting a repository cannot be undone.', 'block', 'block', 'block'],
   'repo-visibility': ['Changing visibility can publish private code.', 'ask', 'ask', 'ask'],
+  'pkill-pattern': ['It matches every process whose command line contains the text and can kill unrelated jobs.', 'ask', 'warn', 'warn'],
 };
 const PRESETS = ['strict', 'balanced', 'relaxed'];
 const MODES = ['off', 'warn', 'ask', 'block'];
 // A project file may lower these only as far as "ask"; user file and env may switch them off.
 const FLOOR = new Set(['secret-read', 'env-dump', 'secret-scan', 'rm-rf', 'repo-delete', 'merge-admin']);
-const KEYS = ['preset', 'rules', 'protectedBranches', 'allowCommands', 'secretFiles', 'ignorePaths', 'off', 'warnOnce'];
+const KEYS = ['preset', 'rules', 'protectedBranches', 'allowCommands', 'secretFiles', 'ignorePaths', 'off', 'warnOnce', 'unattended', 'log'];
 const list = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
 
 // ---------- config ----------
@@ -109,6 +110,12 @@ function cleanLayer(data, label, warn) { // keeps the valid keys, warns about th
   if (data.warnOnce !== undefined) {
     if (typeof data.warnOnce === 'boolean') out.warnOnce = data.warnOnce; else bad('"warnOnce" must be true or false; ignored');
   }
+  if (data.unattended !== undefined) {
+    if (typeof data.unattended === 'boolean' || data.unattended === 'auto') out.unattended = data.unattended; else bad('"unattended" must be "auto", true or false; ignored');
+  }
+  if (data.log !== undefined) {
+    if (typeof data.log === 'boolean') out.log = data.log; else bad('"log" must be true or false; ignored');
+  }
   return out;
 }
 
@@ -133,10 +140,12 @@ function loadConfig(root) {
   if (e.NINE_LIVES_OFF) envData.off = list(e.NINE_LIVES_OFF);
   if (e.NINE_LIVES_PROTECTED) envData.protectedBranches = list(e.NINE_LIVES_PROTECTED);
   if (e.NINE_LIVES_WARN_ONCE) envData.warnOnce = !/^(0|false|off|no)$/i.test(e.NINE_LIVES_WARN_ONCE);
+  if (e.NINE_LIVES_UNATTENDED) envData.unattended = !/^(0|false|off|no)$/i.test(e.NINE_LIVES_UNATTENDED);
   layers.push({ src: 'env', project: false, data: envData, name: 'environment' });
 
   const cfg = { preset: { v: 'balanced', src: 'default' }, protectedBranches: { v: ['main', 'master'], src: 'default' },
-    warnOnce: { v: true, src: 'default' }, rules: {}, allowCommands: [], secretFiles: [], ignorePaths: [], warnings };
+    warnOnce: { v: true, src: 'default' }, unattended: { v: 'auto', src: 'default' }, log: { v: true, src: 'default' },
+    rules: {}, allowCommands: [], secretFiles: [], ignorePaths: [], warnings };
   layers.forEach((l) => { if (l.data.preset) cfg.preset = { v: l.data.preset, src: l.src }; });
   const pi = 1 + PRESETS.indexOf(cfg.preset.v);
   Object.keys(RULES).forEach((id) => { cfg.rules[id] = { level: RULES[id][pi], src: `preset ${cfg.preset.v}${cfg.preset.src === 'default' ? ' (default)' : ''}` }; });
@@ -153,6 +162,8 @@ function loadConfig(root) {
     });
     if (l.data.protectedBranches) cfg.protectedBranches = { v: l.data.protectedBranches, src: l.src };
     if (l.data.warnOnce !== undefined) cfg.warnOnce = { v: l.data.warnOnce, src: l.src };
+    if (l.data.unattended !== undefined) cfg.unattended = { v: l.data.unattended, src: l.src };
+    if (l.data.log !== undefined) cfg.log = { v: l.data.log, src: l.src };
     (l.data.allowCommands || []).forEach((e) => {
       try { cfg.allowCommands.push({ pat: e.pattern, note: e.note || '', src: l.src, project: l.project, test: cmdMatcher(e.pattern) }); } catch (x) { warn(`nine-lives: ${l.name}: allowCommands entry ${JSON.stringify(e.pattern)} is not a valid regex; ignored`); }
     });
@@ -212,6 +223,27 @@ function isSecretPath(p) {
   if (parts.includes('secrets')) return true;
   return false;
 }
+
+// key formats: used by the commit scan and to redact the block log
+const SECRET_PATTERNS = [
+  ['AWS access key id', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g],
+  ['GitHub token', /\bgh[pousr]_[A-Za-z0-9]{30,}/g],
+  ['GitHub fine-grained token', /\bgithub_pat_[A-Za-z0-9_]{20,}/g],
+  ['Anthropic API key', /\bsk-ant-[A-Za-z0-9_-]{20,}/g],
+  ['OpenAI-style API key', /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}/g],
+  ['Slack token', /\bxox[abprs]-[A-Za-z0-9-]{10,}/g],
+  ['Stripe key', /\b[sr]k_(?:live|test)_[0-9A-Za-z]{16,}/g],
+  ['SendGrid key', /\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g],
+  ['npm token', /\bnpm_[A-Za-z0-9]{36}/g],
+  ['Hugging Face token', /\bhf_[A-Za-z0-9]{30,}/g],
+  ['JSON web token', /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g],
+  ['Slack webhook URL', /hooks\.slack\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]+/g],
+  ['Password in URL', /\b[a-z][a-z0-9+.-]*:\/\/[^\s:\/@'"]+:([^\s@\/'"]{6,})@/gi],
+  ['Google API key', /\bAIza[0-9A-Za-z_-]{35}/g],
+  ['Private key block', /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----/g],
+  ['Hard-coded secret assignment',
+    /(?:secret|token|passw(?:or)?d|pass|pwd|api[_-]?key|access[_-]?key|private[_-]?key|auth)[\w.-]*["']?\s*[:=]\s*["']?([A-Za-z0-9\/+=_.-]{16,})/gi],
+];
 
 // ---------- shell parsing (good enough for guardrails, not a full shell) ----------
 function stripHeredocs(s) {
@@ -315,25 +347,6 @@ function makeGuard(cwd) {
       if (!ignoreScan.some((x) => !x.project && x.test(relp(f))) && isSecretPath(f)) found.push(`${f}  secret-type file (never commit these)`);
     });
     const diff = git(dir, ['diff', ...range, '-U0', '--no-color', '--no-ext-diff', '--diff-filter=ACMR']) || '';
-    const PATTERNS = [
-      ['AWS access key id', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g],
-      ['GitHub token', /\bgh[pousr]_[A-Za-z0-9]{30,}/g],
-      ['GitHub fine-grained token', /\bgithub_pat_[A-Za-z0-9_]{20,}/g],
-      ['Anthropic API key', /\bsk-ant-[A-Za-z0-9_-]{20,}/g],
-      ['OpenAI-style API key', /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}/g],
-      ['Slack token', /\bxox[abprs]-[A-Za-z0-9-]{10,}/g],
-      ['Stripe key', /\b[sr]k_(?:live|test)_[0-9A-Za-z]{16,}/g],
-      ['SendGrid key', /\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g],
-      ['npm token', /\bnpm_[A-Za-z0-9]{36}/g],
-      ['Hugging Face token', /\bhf_[A-Za-z0-9]{30,}/g],
-      ['JSON web token', /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g],
-      ['Slack webhook URL', /hooks\.slack\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]+/g],
-      ['Password in URL', /\b[a-z][a-z0-9+.-]*:\/\/[^\s:\/@'"]+:([^\s@\/'"]{6,})@/gi],
-      ['Google API key', /\bAIza[0-9A-Za-z_-]{35}/g],
-      ['Private key block', /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----/g],
-      ['Hard-coded secret assignment',
-        /(?:secret|token|passw(?:or)?d|pass|pwd|api[_-]?key|access[_-]?key|private[_-]?key|auth)[\w.-]*["']?\s*[:=]\s*["']?([A-Za-z0-9\/+=_.-]{16,})/gi],
-    ];
     const PLACEHOLDER = /example|your|xxx|changeme|placeholder|dummy|fake|\*\*\*|\$\{|\{\{/i;
     const mask = (v) => (v.length <= 8 ? '****' : `${v.slice(0, 2)}***(${v.length} chars)`);
     let file = ''; let line = 0;
@@ -344,7 +357,7 @@ function makeGuard(cwd) {
       if (!l.startsWith('+') || ignored(file)) continue;
       const text = l.slice(1);
       const seen = new Set();
-      for (const [name, re] of PATTERNS) {
+      for (const [name, re] of SECRET_PATTERNS) {
         re.lastIndex = 0;
         let m;
         while ((m = re.exec(text))) {
@@ -559,6 +572,13 @@ function makeGuard(cwd) {
     if (cmd === 'git') { gitCmd(args, ctx); return; }
     if (cmd === 'gh') { ghCmd(args); return; }
     if (cmd === 'rm') { rmCmd(args, ctx.cwd); return; }
+    // pkill: the value after -u/-g/-P/... is an option value, not a pattern (pkill -u bob kills by user only)
+    const pkillPattern = () => args.some((a, i) => !a.startsWith('-') && !/^(-[gGPstuUFd]|--(signal|euid|uid|group|pgroup|parent|session|terminal|pidfile|ns|nslist|delimiter))$/.test(args[i - 1] || ''));
+    if (cmd === 'killall' || (cmd === 'pkill' && pkillPattern())) {
+      hit('pkill-pattern', 'ask', `\`${cmd}\` matches every process whose command line contains the text and can kill unrelated jobs.`,
+        'Find the PID (`pgrep -af <name>`), then `kill <PID>`.');
+      return;
+    }
     if (cmd === 'printenv' && (args.length === 0 || args.some((a) => /KEY|TOKEN|SECRET|PASS|CRED/i.test(a)))) {
       hit('env-dump', 'deny', 'this prints environment variables that may hold secrets.', 'Print only a non-secret variable.');
       return;
@@ -647,7 +667,9 @@ function unseenWarns(warns, sessionId) {
   return fresh;
 }
 
-function emit(hits, warnings, sessionId) {
+const UNATTENDED_LINE = 'Unattended run: no one can approve this. Do the safe alternative or report it as blocked.';
+// unattended: nobody can answer a prompt, so every "ask" (config-edit included) becomes "deny"
+function emit(hits, warnings, sessionId, unattended) {
   const lvl = (l) => hits.filter((h) => h.level === l);
   const blocks = lvl('block'); const asks = lvl('ask');
   const warns = blocks.length || asks.length ? [] : unseenWarns(lvl('warn'), sessionId);
@@ -657,8 +679,9 @@ function emit(hits, warnings, sessionId) {
     ? 'Next: tell the user in one sentence why this is risky, then ask: "Allow this once, always for this project, or keep blocking?" Change no config without their yes in chat (see the nine-lives skill, "When the user says it\'s fine").'
     : 'Approve this prompt to allow it once. To remember it, say "always allow this for this project" in chat.');
   const msg = (h) => (h.id === 'config-edit' ? `nine-lives [config-edit]: ${h.why}\n${h.fix}\nThis check cannot be switched off.`
-    : `nine-lives [${h.id}]: ${h.why}\nInstead: ${h.fix}\n${next(h)}\n${offLine(h)}`);
+    : `nine-lives [${h.id}]: ${h.why}\nInstead: ${h.fix}\n${unattended && h.level === 'ask' ? '' : next(h) + '\n'}${offLine(h)}`);
   if (blocks.length) return out({ permissionDecision: 'deny', permissionDecisionReason: pre + blocks.map(msg).join('\n\n') });
+  if (asks.length && unattended) return out({ permissionDecision: 'deny', permissionDecisionReason: pre + asks.map(msg).join('\n\n') + '\n\n' + UNATTENDED_LINE });
   if (asks.length) return out({ permissionDecision: 'ask', permissionDecisionReason: pre + asks.map(msg).join('\n\n') });
   // warn: no permissionDecision, so the normal permission flow is untouched; Claude gets the note as context
   const ctx = pre + warns.map((h) => `nine-lives [${h.id}] (warning, the command still runs): ${h.why} Safer: ${h.fix} Silence: {"rules":{"${h.id}":"off"}}`).join('\n');
@@ -674,12 +697,61 @@ function freshWarnings(ws, root) {
   return ws;
 }
 
+// ---------- block log + stats ----------
+const LOG_MAX = 1024 * 1024;
+const logFile = () => path.join(os.homedir(), '.claude', 'nine-lives.log');
+function redact(s) { // key formats -> [redacted], secret-type paths -> [secret-path]; then the first 80 characters
+  let x = String(s);
+  SECRET_PATTERNS.forEach(([, re]) => { x = x.replace(re, '[redacted]'); });
+  x = x.replace(/\b(Bearer|Basic|token)\s+['"]?[^\s'"]+/gi, '$1 [redacted]').replace(/(Authorization:\s*)(?!Bearer|Basic|token)[^\s'"]+/gi, '$1[redacted]');
+  x = x.replace(/((?:^|\s)(?:-u|--user)[\s=]*['"]?)[^\s'"]*:[^\s'"]+/g, '$1[redacted]').replace(/((?:x-)?api-key:\s*)[^\s'"]+/gi, '$1[redacted]');
+  x = x.split(/(\s+)/).map((w) => (w.trim() && isSecretPath(w.replace(/^['"]+|['"]+$/g, '')) ? '[secret-path]' : w)).join('');
+  return x.replace(/\s+/g, ' ').slice(0, 80);
+}
+// one JSON line per deny / ask / warn. Never throws: a log problem must not block or allow anything.
+function logHits(hits, tool, cwd, what, unattended) {
+  if (!hits.length) return;
+  try {
+    const f = logFile();
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    try { if (fs.statSync(f).size > LOG_MAX) fs.renameSync(f, f + '.1'); } catch (e) { /* no log yet */ }
+    const decision = (h) => (h.level === 'block' || (h.level === 'ask' && unattended) ? 'deny' : h.level);
+    const cmd = redact(what || '');
+    const lines = hits.map((h) => JSON.stringify({ ts: new Date().toISOString(), rule: h.id, decision: decision(h), tool: String(tool || ''), cwd: path.basename(cwd || ''), cmd }));
+    fs.appendFileSync(f, lines.join('\n') + '\n', { mode: 0o600 });
+  } catch (e) { /* ignore */ }
+}
+function showStats(daysArg) {
+  const days = Number(daysArg) > 0 ? Number(daysArg) : 7;
+  const since = Date.now() - days * 86400000;
+  const counts = {}; let n = 0;
+  [logFile() + '.1', logFile()].forEach((f) => {
+    let txt = '';
+    try { txt = fs.readFileSync(f, 'utf8'); } catch (e) { return; }
+    txt.split('\n').forEach((l) => {
+      let d;
+      try { d = JSON.parse(l); } catch (e) { return; } // a broken line is skipped
+      if (!d || typeof d.rule !== 'string' || !(Date.parse(d.ts) >= since)) return;
+      const c = counts[d.rule] || (counts[d.rule] = { deny: 0, ask: 0, warn: 0 });
+      if (d.decision in c) { c[d.decision]++; n++; }
+    });
+  });
+  const L = [`nine-lives stats: last ${days} day${days === 1 ? '' : 's'}, ${n} event${n === 1 ? '' : 's'} (~/.claude/nine-lives.log)`];
+  if (!n) return L.concat('Nothing was denied, asked or warned about.').join('\n');
+  L.push('', 'rule              deny   ask  warn');
+  Object.entries(counts).sort((a, b) => (b[1].deny + b[1].ask + b[1].warn) - (a[1].deny + a[1].ask + a[1].warn))
+    .forEach(([id, c]) => L.push(`${id.padEnd(17)} ${String(c.deny).padStart(4)} ${String(c.ask).padStart(5)} ${String(c.warn).padStart(5)}`));
+  return L.join('\n');
+}
+
 // ---------- /nine-lives ----------
 function showConfig(cfg, root) {
   const L = [`nine-lives: active configuration for ${root}`, ''];
   L.push(`preset: ${cfg.preset.v}   (from ${cfg.preset.src})`);
   L.push(`protectedBranches: ${cfg.protectedBranches.v.join(', ')}   (from ${cfg.protectedBranches.src})`);
   L.push(`warnOnce: ${cfg.warnOnce.v}   (from ${cfg.warnOnce.src})`);
+  L.push(`unattended: ${cfg.unattended.v}   (from ${cfg.unattended.src})`);
+  L.push(`log: ${cfg.log.v}   (from ${cfg.log.src})`);
   const lst = (n, a) => L.push(`${n}: ${a.length ? a.map((x) => `${x.pat} [${x.src}]`).join(', ') : '(none)'}`);
   lst('secretFiles', cfg.secretFiles); lst('ignorePaths', cfg.ignorePaths);
   L.push('', 'Remembered allowances (allowCommands):');
@@ -690,8 +762,8 @@ function showConfig(cfg, root) {
   L.push('Forget one: /nine-lives forget <rule or exact pattern>  (add --user for the user file).');
   L.push('', 'rule              mode    source');
   Object.keys(RULES).forEach((id) => L.push(`${id.padEnd(17)} ${cfg.rules[id].level.padEnd(7)} ${cfg.rules[id].src}`));
-  L.push('', 'Files, low to high priority: ~/.claude/nine-lives.json, .nine-lives.json (old), .claude/nine-lives.json, environment (NINE_LIVES_PRESET, NINE_LIVES_OFF, NINE_LIVES_PROTECTED, NINE_LIVES_WARN_ONCE).',
-    'Modes: off | warn | ask | block. Example: {"rules":{"force-push":"off"}}. Why a rule exists: /nine-lives why <rule>.');
+  L.push('', 'Files, low to high priority: ~/.claude/nine-lives.json, .nine-lives.json (old), .claude/nine-lives.json, environment (NINE_LIVES_PRESET, NINE_LIVES_OFF, NINE_LIVES_PROTECTED, NINE_LIVES_WARN_ONCE, NINE_LIVES_UNATTENDED).',
+    'Modes: off | warn | ask | block. Example: {"rules":{"force-push":"off"}}. Why a rule exists: /nine-lives why <rule>. Counts per rule: /nine-lives stats [days].');
   cfg.warnings.forEach((w) => L.push('', w));
   return L.join('\n');
 }
@@ -731,6 +803,10 @@ function showWhy(cfg, id) {
 
 function main() {
   const mode = process.argv[2];
+  if (mode === 'stats' || (mode === 'config' && process.argv[3] === 'stats')) {
+    process.stdout.write(showStats(process.argv[mode === 'stats' ? 3 : 4]) + '\n');
+    return;
+  }
   if (mode === 'config') { // the /nine-lives command: config | config why <rule>
     const cwd = process.env.CLAUDE_PROJECT_DIR || process.cwd();
     const root = projectRoot(cwd);
@@ -762,7 +838,14 @@ function main() {
     g.analyzeString(ti.command, { cwd }, 0);
     g.checkConfigCommand(ti.command);
   }
-  emit(g.hits, freshWarnings(g.cfg.warnings, projectRoot(cwd)), g.cfg.warnOnce.v && input.session_id);
+  // "auto": Claude Code's dontAsk mode is the one reliable sign that no one answers prompts (claude -p reports "default")
+  const ua = g.cfg.unattended.v;
+  const unattended = ua === true || (ua === 'auto' && input.permission_mode === 'dontAsk');
+  if (g.cfg.log.v) {
+    const p = [ti.file_path, ti.notebook_path, ti.path, ti.glob].find((x) => typeof x === 'string');
+    logHits(g.hits, input.tool_name, cwd, typeof ti.command === 'string' ? ti.command : p && path.basename(p), unattended);
+  }
+  emit(g.hits, freshWarnings(g.cfg.warnings, projectRoot(cwd)), g.cfg.warnOnce.v && input.session_id, unattended);
 }
 
 if (require.main === module) {
