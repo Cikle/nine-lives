@@ -1,6 +1,6 @@
-<h1><img src="assets/logo.svg" alt="nine-lives" width="320"></h1>
+<h1 align="center"><img src="assets/logo.svg" alt="nine-lives" width="234"></h1>
 
-Cats have nine lives. Your repo only has one, so this plugin makes sure Claude Code does not spend it.
+<p align="center">Cats have nine lives. Your repo only has one, so this plugin makes sure Claude Code does not spend it.</p>
 
 It teaches Claude a safe git workflow (a skill) and stops the dangerous commands before they run (hooks). Every rule is adjustable, so nobody gets blocked for something they have always done.
 
