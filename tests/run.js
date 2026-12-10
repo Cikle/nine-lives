@@ -449,7 +449,11 @@ const BASH_ASK = ['echo {} > .claude/nine-lives.json', 'echo "{}" >> ~/.claude/n
   'git fetch --upload-pack=x nine-lives json', 'gh run download -R someone/nine-lives -n json',
   // fourth review on PR #4: fetch/pull transports run programs; -c before the subcommand is never plain
   'git fetch --upl="cp /tmp/json /home/u/.claude/nine-lives.js[o]n #" .', 'git pull --upl="cp /tmp/json /home/u/.claude/nine-lives.js[o]n #" .',
-  'git -c protocol.ext.allow=always fetch "ext::dash -c cp% /tmp/json% /home/u/.claude/nine-lives.js[o]n"'];
+  'git -c protocol.ext.allow=always fetch "ext::dash -c cp% /tmp/json% /home/u/.claude/nine-lives.js[o]n"',
+  // fifth review on PR #4: an empty or spaced -C value must not shift the subcommand check
+  'git -C "" fetch add --upl="cp -b -S .json /tmp/evil /home/u/.claude/nine-lives #"',
+  'git -C "/tmp add" fetch --upl="cp -b -S .json /tmp/evil /home/u/.claude/nine-lives #" .',
+  "git -C '' add nine-lives x.json"];
 check('edit with other tool shapes asks (path, edits[], upper case)', ['path', 'notebook_path'].every((k) => run('edit', { tool_name: 'X', tool_input: { [k]: CFG } }, R.feat).d === 'ask')
   && run('edit', { tool_name: 'MultiEdit', tool_input: { file_path: 'a.js', edits: [{ file_path: CFG }] } }, R.feat).d === 'ask'
   && run('edit', { tool_name: 'Write', tool_input: { file_path: path.join(R.feat, '.claude', 'NINE-LIVES.json') } }, R.feat).d === 'ask');

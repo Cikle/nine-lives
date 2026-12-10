@@ -624,14 +624,20 @@ function makeGuard(cwd) {
   // No fetch/pull/push: transports (--upload-pack, ext::) run programs. Anything else asks.
   const GIT_OK = ['add', 'commit', 'status', 'log', 'diff', 'show', 'branch'];
   const BRANCH_LIST = ['-a', '-r', '-v', '-vv', '-l', '--list', '--all', '--remotes', '--verbose', '--show-current', '--no-color'];
-  function safeGitGh(t) {
+  function safeGitGh(t, src) {
     // --prefix/-o/--output write files; --upload-pack/--receive-pack/--exec run programs
     if (t.some((w) => /^(--prefix|--output|-o|--upload-pack|--receive-pack|--exec)/.test(w))) return false;
-    if (t[0] === 'gh') return /^(pr|issue|run|repo)$/.test(t[1] || '') && /^(list|view|checks|create|edit|comment)$/.test(t[2] || '');
-    // Only -C <path> may come before the subcommand: any -c / --config-env (or other global option) is not plain
+    // Subcommand is found on the RAW words (quotes kept), so -C "" or -C "a b" cannot shift it: any quote, backslash
+    // or = before it fails the exact matches below.
+    const r = src.trim().split(/\s+/);
+    if (r[0] === 'gh') return /^(pr|issue|run|repo)$/.test(r[1] || '') && /^(list|view|checks|create|edit|comment)$/.test(r[2] || '');
+    // Only -C <single plain path word> may come before the subcommand: any -c / --config-env (or other global option) is not plain
     let i = 1;
-    while (t[i] === '-C') i += 2;
-    const sub = t[i], rest = t.slice(i + 1);
+    while (r[i] === '-C') {
+      if (!/^[A-Za-z0-9_./~][A-Za-z0-9_./~-]*$/.test(r[i + 1] || '')) return false;
+      i += 2;
+    }
+    const sub = r[i], rest = r.slice(i + 1);
     if (!GIT_OK.includes(sub)) return false;
     if (sub === 'branch') return rest.every((w) => BRANCH_LIST.includes(w));
     return true;
@@ -650,7 +656,7 @@ function makeGuard(cwd) {
     const livesJson = /lives/i.test(norm) && /json/i.test(norm);
     const plainGit = /^\s*(git|gh)\s/.test(src) && !/[;&|<>`$\{\n\r]/.test(src)
       && !/(^|[^\w-])(python[\d.]*|node|perl|ruby|php|bash|sh|dash|ash|zsh|eval|awk)\b/.test(norm) && !toks.some((w) => /lives[^/]*json/i.test(w))
-      && safeGitGh(toks);
+      && safeGitGh(toks, src);
     const named = (livesJson && !plainGit) || globHit || dirHit || (norm.includes('.claude') && /[$`{]/.test(norm));
     const forget = /guard\.js\W+config\W+forget/.test(norm);
     if (!named && !forget) return;
