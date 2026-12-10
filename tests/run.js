@@ -9,7 +9,7 @@ const GUARD = path.join(__dirname, '..', 'hooks', 'guard.js');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-test-'));
 const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
   GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' };
-delete env.NINE_LIVES_OFF; delete env.NINE_LIVES_PROTECTED; delete env.NINE_LIVES_WARN_ONCE; delete env.CLAUDE_PROJECT_DIR;
+delete env.NINE_LIVES_OFF; delete env.NINE_LIVES_PROTECTED; delete env.NINE_LIVES_WARN_ONCE; delete env.NINE_LIVES_UNATTENDED; delete env.CLAUDE_PROJECT_DIR;
 // An empty HOME keeps the machine's own ~/.claude/nine-lives.json out of the tests.
 // The old cases below were written when every rule blocked, which is what the strict preset does.
 const fakeHome = path.join(tmp, 'home');
@@ -168,6 +168,11 @@ const BLOCK = [
 const ASK = [
   ['git push --force-with-lease', 'git push --force-with-lease origin feature-x'],
   ['gh pr merge', 'gh pr merge 12 --merge'],
+  ['pkill -f', 'pkill -f "node server.js"'],
+  ['pkill pattern', 'pkill node'],
+  ['killall', 'killall node'],
+  ['pkill via sudo', 'sudo pkill -9 -f worker'],
+  ['pkill in a chain', 'npm test; pkill -f vite'],
 ];
 const ALLOW = [
   ['git status', 'git status'],
@@ -210,6 +215,8 @@ const ALLOW = [
   ['gh pr checks', 'gh pr checks 12'],
   ['grep pattern mentions .env', 'grep -rn "\\.env" src'],
   ['rg pattern mentions process.env', "rg 'process.env' src"],
+  ['kill by PID', 'kill 12345'],
+  ['pgrep -af', 'pgrep -af node'],
 ];
 
 let pass = 0; let fail = 0;
@@ -421,13 +428,18 @@ const BASH_ASK = ['echo {} > .claude/nine-lives.json', 'echo "{}" >> ~/.claude/n
   'cat .claude/nine-lives.json > /tmp/y',
   // names built at runtime (review finding)
   'a=nin; echo x > .claude/${a}e-lives.json', 'a=.ni; echo x > ${a}ne-lives.json', 'echo x > .claude/nin{e}-lives.json', 'echo x > .claude/ni$(echo ne)-lives.json',
-  'f=.claude/n; echo x > ${f}ine-lives.json', 'printf x | dd of=.claude/$(printf nin)e-lives.json', 'cd .claude; echo x > ni$(echo ne)-lives.json'];
+  'f=.claude/n; echo x > ${f}ine-lives.json', 'printf x | dd of=.claude/$(printf nin)e-lives.json', 'cd .claude; echo x > ni$(echo ne)-lives.json',
+  'a=nine; b=lives; echo x > .$a-$b.json'];
 check('edit with other tool shapes asks (path, edits[], upper case)', ['path', 'notebook_path'].every((k) => run('edit', { tool_name: 'X', tool_input: { [k]: CFG } }, R.feat).d === 'ask')
   && run('edit', { tool_name: 'MultiEdit', tool_input: { file_path: 'a.js', edits: [{ file_path: CFG }] } }, R.feat).d === 'ask'
   && run('edit', { tool_name: 'Write', tool_input: { file_path: path.join(R.feat, '.claude', 'NINE-LIVES.json') } }, R.feat).d === 'ask');
 BASH_ASK.forEach((cmd) => { const r = cc(cmd); check(`bash config write asks: ${cmd}`, r.d === 'ask' && r.reason.includes('config-edit'), r.d); });
 ['cat .claude/nine-lives.json', 'ls -l .claude/nine-lives.json', 'grep rules .claude/nine-lives.json', 'git status', 'ls .claude', 'cat .claude/nine-lives.json 2>/dev/null',
   'git diff .claude/nine-lives.json', 'git show HEAD:.claude/nine-lives.json', 'git add src/a.js .claude/settings.json'].forEach((cmd) => check(`bash reading config does not ask: ${cmd}`, cc(cmd).d === 'allow', cc(cmd).d));
+// regression 10 Dec: a repo path with "nine-lives" plus any "json" was taken for a config edit
+['git -C /srv/x/nine-lives/repo add hooks/guard.js .claude-plugin/plugin.json', 'gh pr list -R someone/nine-lives --json number,title',
+  'git -C /srv/x/nine-lives/repo commit -m "bump plugin.json version"',
+  'gh issue create -R someone/nine-lives --title x --body "add `--json` output, see `${HOME}`"'].forEach((cmd) => check(`repo path + json is not a config edit: ${cmd}`, cc(cmd).d === 'allow', `${cc(cmd).d} ${cc(cmd).reason.slice(0, 80)}`));
 clear();
 
 // allowCommands entry with a note; /nine-lives listing shows it; forget restores the default
@@ -461,6 +473,78 @@ check('why prints the reason and presets', (() => {
   return /overwrites other people/.test(o) && /strict: block\s+balanced: block\s+relaxed: ask/.test(o);
 })());
 check('why with an unknown rule lists the rules', /no rule called "nope"/.test(cp.spawnSync('node', [GUARD, 'config', 'why', 'nope'], { encoding: 'utf8', env }).stdout));
+
+// pkill-pattern per preset
+check('pkill-pattern: balanced warns', (() => { const r = c('pkill -f vite'); return r.pd === undefined && r.ctx.includes('[pkill-pattern]') && r.ctx.includes('pgrep -af'); })());
+check('pkill-pattern: relaxed warns', c('killall node', 'feat', PRE('relaxed')).ctx.includes('[pkill-pattern]'));
+check('pkill-pattern: strict asks', c('pkill node', 'feat', PRE('strict')).d === 'ask');
+
+// unattended: every ask becomes deny, with the unattended line last
+const UA = { NINE_LIVES_UNATTENDED: '1' };
+const ua = c('git add -A', 'feat', UA);
+check('unattended: ask becomes deny', ua.d === 'deny' && ua.reason.trim().endsWith('Unattended run: no one can approve this. Do the safe alternative or report it as blocked.'), ua.reason);
+check('unattended: no "approve this prompt" line', !ua.reason.includes('Approve this prompt'));
+check('unattended: deny stays deny', c('git reset --hard', 'feat', UA).d === 'deny');
+check('unattended: warn stays a warning', (() => { const r = c('git commit -m x', 'main', UA); return r.pd === undefined && r.ctx.includes('[commit-main]'); })());
+check('not unattended: ask unchanged', c('git add -A').d === 'ask' && c('git add -A', 'feat', { NINE_LIVES_UNATTENDED: '0' }).d === 'ask');
+const pm = (mode, x) => run('bash', { permission_mode: mode, tool_name: 'Bash', tool_input: { command: 'git add -A' } }, R.feat, { NINE_LIVES_PRESET: '', ...(x || {}) });
+check('unattended auto: dontAsk mode denies', pm('dontAsk').d === 'deny');
+check('unattended auto: default mode still asks', pm('default').d === 'ask' && pm(undefined).d === 'ask');
+check('unattended env 0 beats dontAsk', pm('dontAsk', { NINE_LIVES_UNATTENDED: '0' }).d === 'ask');
+put(UCFG, { unattended: false });
+check('unattended false in config beats dontAsk', pm('dontAsk').d === 'ask');
+put(UCFG, { unattended: true });
+check('unattended true in config denies', c('git add -A').d === 'deny');
+check('unattended: config edit becomes deny', (() => { const r = run('edit', { tool_name: 'Edit', tool_input: { file_path: CFG } }, R.feat, { NINE_LIVES_PRESET: '' }); return r.d === 'deny' && r.reason.includes('config-edit') && r.reason.trim().endsWith('report it as blocked.'); })());
+put(UCFG, { unattended: 'sometimes' });
+check('unattended: bad value ignored with a warning', (() => { const r = c('git add -A'); return r.d === 'ask' && /"unattended" must be/.test(r.reason); })());
+clear();
+check('config edit still asks when not unattended', run('edit', { tool_name: 'Edit', tool_input: { file_path: CFG } }, R.feat, { NINE_LIVES_PRESET: '' }).d === 'ask');
+
+// block log + stats (own HOME so the file starts empty)
+const LH = path.join(tmp, 'loghome');
+const LOG = path.join(LH, '.claude', 'nine-lives.log');
+fs.mkdirSync(path.join(LH, '.claude'), { recursive: true });
+const lc = (cmd, x) => c(cmd, 'feat', { HOME: LH, ...(x || {}) });
+const logLines = () => { try { return fs.readFileSync(LOG, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch (e) { return []; } };
+lc('git reset --hard');
+const l1 = logLines();
+check('log: a deny writes one line with the fields', l1.length === 1 && l1[0].rule === 'reset-hard' && l1[0].decision === 'deny' && l1[0].tool === 'Bash' && l1[0].cwd === 'proj' && l1[0].cmd === 'git reset --hard' && !Number.isNaN(Date.parse(l1[0].ts)), JSON.stringify(l1));
+lc('git add -A'); lc('pkill -f vite');
+check('log: ask and warn are logged too', (() => { const l = logLines(); return l.length === 3 && l[1].decision === 'ask' && l[2].decision === 'warn' && l[2].rule === 'pkill-pattern'; })());
+lc('git add -A', UA);
+check('log: unattended ask is logged as deny', logLines().pop().decision === 'deny');
+lc('git status');
+check('log: an allowed call writes nothing', logLines().length === 4);
+lc(`git reset --hard; curl -H "Authorization: token ${FAKE.gh}" https://x`);
+check('log: key is redacted', (() => { const l = logLines().pop(); return !JSON.stringify(l).includes(FAKE.gh) && !JSON.stringify(l).includes(FAKE.gh.slice(4, 14)) && l.cmd.includes('[redacted]'); })(), JSON.stringify(logLines().pop()));
+lc('cat /srv/app/secrets/db-password.txt');
+check('log: secret paths are not logged', (() => { const l = logLines().pop(); return l.rule === 'secret-read' && !l.cmd.includes('db-password') && l.cmd.includes('[secret-path]'); })(), JSON.stringify(logLines().pop()));
+lc('git reset --hard ' + 'x'.repeat(200));
+check('log: command cut to 80 characters', logLines().pop().cmd.length === 80);
+run('read', { tool_name: 'Read', tool_input: { file_path: '/home/u/.ssh/id_rsa' } }, R.feat, { HOME: LH });
+check('log: Read logs the file name only', (() => { const l = logLines().pop(); return l.tool === 'Read' && !l.cmd.includes('/'); })());
+fs.writeFileSync(path.join(LH, '.claude', 'nine-lives.json'), '{"log": false}');
+const before = logLines().length;
+lc('git reset --hard');
+check('log: "log": false writes nothing', logLines().length === before);
+fs.rmSync(path.join(LH, '.claude', 'nine-lives.json'));
+// stats
+const stats = (...a) => cp.spawnSync('node', [GUARD, ...a], { encoding: 'utf8', env: { ...env, HOME: LH } });
+fs.appendFileSync(LOG, 'not json\n{"broken\n' + JSON.stringify({ ts: new Date(Date.now() - 30 * 86400000).toISOString(), rule: 'clean', decision: 'deny' }) + '\n');
+const so = stats('stats').stdout;
+check('stats: counts per rule and decision, last 7 days', /last 7 days/.test(so) && /reset-hard\s+3\s+0\s+0/.test(so) && /add-all\s+1\s+1\s+0/.test(so) && /pkill-pattern\s+0\s+0\s+1/.test(so), so);
+check('stats: old entries and broken lines are skipped', !/\bclean\b/.test(so));
+check('stats: days argument and the /nine-lives stats route', /\bclean\s+1/.test(stats('stats', '60').stdout) && /last 60 days/.test(stats('config', 'stats', '60').stdout));
+check('stats: no log says so', /Nothing was denied/.test(cp.spawnSync('node', [GUARD, 'stats'], { encoding: 'utf8', env: { ...env, HOME: path.join(tmp, 'nolog') } }).stdout));
+// rotation at ~1 MB
+fs.writeFileSync(LOG, 'x'.repeat(1024 * 1024 + 10));
+lc('git reset --hard');
+check('log: rotates to .1 above 1 MB', fs.statSync(LOG + '.1').size > 1024 * 1024 && logLines().length === 1);
+// an unwritable log never blocks or crashes
+fs.rmSync(LOG); fs.rmSync(LOG + '.1'); fs.mkdirSync(LOG);
+check('log: unwritable log -> decision unchanged, no crash', (() => { const a = lc('git reset --hard'); const b = lc('git status'); return a.d === 'deny' && a.status === 0 && b.d === 'allow' && b.status === 0; })());
+check('stats: unreadable log does not crash', stats('stats').status === 0);
 
 // Fail-open on garbage input
 const bad = cp.spawnSync('node', [GUARD, 'bash'], { input: 'not json', encoding: 'utf8' });

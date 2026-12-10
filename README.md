@@ -100,6 +100,7 @@ The default column is the `balanced` preset. Ids are what you use in the config.
 | `merge-admin` | block | Merges past failing checks | `gh pr merge --admin` |
 | `repo-delete` | block | Cannot be undone | `gh repo delete` |
 | `repo-visibility` | ask | Can publish private code | `gh repo edit --visibility` |
+| `pkill-pattern` | warn | Matches every process whose command line contains the text, so it can kill unrelated jobs | `pkill -f`, `pkill <pattern>`, `killall`. Safer: `pgrep -af <name>`, then `kill <PID>`. Asks in `strict` |
 
 The guard looks inside `bash -c '...'`, `eval`, `$(...)`, backticks, `;` `&&` `|` chains, `sudo`/`env`/`command` prefixes, `/usr/bin/git` and `git -C dir`. Extra spaces and `\git` do not get past it.
 
@@ -127,7 +128,7 @@ flowchart LR
     A["Built-in defaults: balanced preset"] --> B["User file: ~/.claude/nine-lives.json"]
     B --> C["Old project file: .nine-lives.json"]
     C --> D["Project file: .claude/nine-lives.json"]
-    D --> E["Environment: NINE_LIVES_PRESET, NINE_LIVES_OFF, NINE_LIVES_PROTECTED, NINE_LIVES_WARN_ONCE"]
+    D --> E["Environment: NINE_LIVES_PRESET, NINE_LIVES_OFF, NINE_LIVES_PROTECTED, NINE_LIVES_WARN_ONCE, NINE_LIVES_UNATTENDED"]
     E --> F["Active config"]
 ```
 
@@ -148,7 +149,9 @@ A project file can loosen or tighten. It is checked into the repo, so everyone o
   "secretFiles": ["*.vault", "ops/keys/**"],
   "ignorePaths": ["tests/fixtures/**"],
   "off": ["merge-gate"],
-  "warnOnce": true
+  "warnOnce": true,
+  "unattended": "auto",
+  "log": true
 }
 ```
 
@@ -159,6 +162,21 @@ A project file can loosen or tighten. It is checked into the repo, so everyone o
 - `ignorePaths`: files the commit-time secret scan skips. Same pattern rules. From a project file it skips the content scan only; secret-type file names (`.env`, `*.pem`) are still caught.
 - `protectedBranches`: default `main`, `master`. An empty list is ignored.
 - `warnOnce`: default `true`. Each `warn` rule speaks once per session. `false` repeats it on every matching command.
+- `unattended`: default `"auto"`. See [Unattended runs](#unattended-runs).
+- `log`: default `true`. See [Block log and stats](#block-log-and-stats).
+
+### Unattended runs
+
+In a run where nobody watches (a cron job, `claude -p`, a background agent), an `ask` waits for an answer that never comes or wastes a retry. In unattended mode every `ask` becomes a `deny`, and the reason ends with: "Unattended run: no one can approve this. Do the safe alternative or report it as blocked." `block` and `warn` do not change. The config-edit prompt becomes a deny too, so an unattended Claude can never loosen its own guard.
+
+- `"unattended": true` or `NINE_LIVES_UNATTENDED=1`: always on. `false` or `NINE_LIVES_UNATTENDED=0`: always off.
+- `"auto"` (default): on only when Claude Code runs with `--permission-mode dontAsk`. `claude -p` reports the same mode as an interactive session, so it cannot be told apart: set `NINE_LIVES_UNATTENDED=1` in the script that starts it.
+
+### Block log and stats
+
+Every deny, ask and warning adds one JSON line to `~/.claude/nine-lives.log`: time, rule id, decision, tool, the name of the working folder, and the first 80 characters of the command. Key formats are replaced with `[redacted]` and secret-type paths with `[secret-path]`; for Read and Grep only the file name is logged. The log moves to `nine-lives.log.1` at about 1 MB. A log that cannot be written is skipped; it never blocks a call. `"log": false` switches it off.
+
+`/nine-lives stats` (or `node hooks/guard.js stats [days]`) counts the lines per rule and decision, last 7 days by default. Use it to see which rules fire most and which ones to tune.
 
 ### Presets
 
@@ -275,7 +293,7 @@ nine-lives/
   README.md
 ```
 
-`guard.js` has no dependencies and no state. Each call is a fresh process that reads the files, answers and exits.
+`guard.js` has no dependencies. Each call is a fresh process that reads the files, answers and exits. The only things it writes are the block log and a small per-session file in the temp folder for `warnOnce`.
 
 ## Limits
 
