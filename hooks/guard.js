@@ -628,13 +628,13 @@ function makeGuard(cwd) {
       try { const re = new RegExp('^' + globRe(w.split('/').pop(), false) + '$', 'i'); return CFG_NAMES.some((n) => re.test(n)); } catch (e) { return false; }
     })());
     const dirHit = toks.some((w) => path.basename(w) === '.claude');
-    // "lives…json" inside one file name catches names built from pieces (${a}e-lives.json, nin{e}-lives.json, $(echo ne)-lives.json).
-    // "lives" apart from the file name counts only with ".json" and $ ` { + or an interpreter (a name put together at run time,
-    // e.g. b=lives; echo > .$a-$b.json or open(a+'.json')), so a repo path with "nine-lives" plus `--json` or plain text is not a config edit.
-    const fileHit = toks.some((w) => /lives[^/]*json/i.test(w));
-    const builtHit = /lives/i.test(norm) && /\.json/i.test(norm)
-      && (/[$`{+]/.test(norm) || /(^|[\s;|&(/])(python[\d.]*|node|perl|ruby|php|bash|sh|zsh|eval|awk)\b/.test(norm));
-    const named = fileHit || builtHit || globHit || dirHit || (norm.includes('.claude') && /[$`{]/.test(norm));
+    // "lives" + "json" in any order also catches names built from pieces (${a}e-lives.json, 'nine-lives.' + 'json', ['nine-lives','json'].join('.')).
+    // One exception: a single plain git/gh command (no chaining, redirect, expansion or interpreter) that names no config file,
+    // e.g. gh pr list -R x/nine-lives --json. git add .nine-lives.json still asks.
+    const livesJson = /lives/i.test(norm) && /json/i.test(norm);
+    const plainGit = /^\s*(git|gh)\s/.test(src) && !/[;&|<>`$\{\n\r]/.test(src)
+      && !/(^|[^\w-])(python[\d.]*|node|perl|ruby|php|bash|sh|zsh|eval|awk)\b/.test(norm) && !toks.some((w) => /lives[^/]*json/i.test(w));
+    const named = (livesJson && !plainGit) || globHit || dirHit || (norm.includes('.claude') && /[$`{]/.test(norm));
     const forget = /guard\.js\W+config\W+forget/.test(norm);
     if (!named && !forget) return;
     const first = (s) => { const w = s.slice(); while (w.length && /^[A-Za-z_]\w*=/.test(w[0])) w.shift(); return w.length ? path.basename(w[0]) : ''; };
@@ -708,7 +708,8 @@ const logFile = () => path.join(os.homedir(), '.claude', 'nine-lives.log');
 function redact(s) { // key formats -> [redacted], secret-type paths -> [secret-path]; then the first 80 characters
   let x = String(s);
   SECRET_PATTERNS.forEach(([, re]) => { x = x.replace(re, '[redacted]'); });
-  x = x.replace(/\b(Bearer|Basic|token)\s+[^\s'"]+/gi, '$1 [redacted]').replace(/(Authorization:\s*)(?!Bearer|Basic|token)[^\s'"]+/gi, '$1[redacted]');
+  x = x.replace(/\b(Bearer|Basic|token)\s+['"]?[^\s'"]+/gi, '$1 [redacted]').replace(/(Authorization:\s*)(?!Bearer|Basic|token)[^\s'"]+/gi, '$1[redacted]');
+  x = x.replace(/((?:^|\s)(?:-u|--user)[\s=]*['"]?)[^\s'"]*:[^\s'"]+/g, '$1[redacted]').replace(/((?:x-)?api-key:\s*)[^\s'"]+/gi, '$1[redacted]');
   x = x.split(/(\s+)/).map((w) => (w.trim() && isSecretPath(w.replace(/^['"]+|['"]+$/g, '')) ? '[secret-path]' : w)).join('');
   return x.replace(/\s+/g, ' ').slice(0, 80);
 }

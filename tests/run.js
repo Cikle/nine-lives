@@ -433,7 +433,15 @@ const BASH_ASK = ['echo {} > .claude/nine-lives.json', 'echo "{}" >> ~/.claude/n
   // names joined inside an interpreter (review finding on PR #4)
   `python3 -c "a='nine-lives'; open(a+'.json','w').write('{}')"`, `python3 -c "open('nine-lives' + '.json','w').write('{}')"`,
   `python3 -c "open('/home/recon/.claude/nine-lives' + '.json','w')"`, `node -e "require('fs').writeFileSync(['nine-lives','.json'].join(''),'x')"`,
-  `perl -e "open(F,'>','nine-lives'.'.json')"`];
+  `perl -e "open(F,'>','nine-lives'.'.json')"`,
+  // second review on PR #4: names without a literal ".json" must ask, as on main
+  `python3 -c "open('nine-lives.' 'json','w').write('{}')"`, `python3 -c "open('nine-lives.%s' % 'json','w').write('{}')"`,
+  `python3 -c "open('nine-lives.{}'.format('json'),'w').write('{}')"`, `python3 -c "e='json'; open(f'nine-lives.{e}','w').write('{}')"`,
+  `python3 -c "open('.'.join(['nine-lives', 'json']),'w').write('{}')"`, `node -e "require('fs').writeFileSync(['nine-lives', 'json'].join('.'),'{}')"`,
+  `perl -e 'open F,">","nine-lives." . "json"; print F "{}"'`, `ruby -e 'File.write("nine-lives." "json", "{}")'`,
+  'e=json; cp /tmp/x nine-lives.$e', 'python3 /tmp/w.py nine-lives json', 'git add .nine-lives.json', 'git add .claude/nine-lives.json',
+  'git -C /x/nine-lives add -A; python3 /tmp/w.py json', 'gh issue create -R someone/nine-lives --title x --body "add `--json` output, see `${HOME}`"',
+  'git -c alias.x="!sh /tmp/w nine-lives json" x'];
 check('edit with other tool shapes asks (path, edits[], upper case)', ['path', 'notebook_path'].every((k) => run('edit', { tool_name: 'X', tool_input: { [k]: CFG } }, R.feat).d === 'ask')
   && run('edit', { tool_name: 'MultiEdit', tool_input: { file_path: 'a.js', edits: [{ file_path: CFG }] } }, R.feat).d === 'ask'
   && run('edit', { tool_name: 'Write', tool_input: { file_path: path.join(R.feat, '.claude', 'NINE-LIVES.json') } }, R.feat).d === 'ask');
@@ -442,8 +450,7 @@ BASH_ASK.forEach((cmd) => { const r = cc(cmd); check(`bash config write asks: ${
   'git diff .claude/nine-lives.json', 'git show HEAD:.claude/nine-lives.json', 'git add src/a.js .claude/settings.json'].forEach((cmd) => check(`bash reading config does not ask: ${cmd}`, cc(cmd).d === 'allow', cc(cmd).d));
 // regression 10 Dec: a repo path with "nine-lives" plus any "json" was taken for a config edit
 ['git -C /srv/x/nine-lives/repo add hooks/guard.js .claude-plugin/plugin.json', 'gh pr list -R someone/nine-lives --json number,title',
-  'git -C /srv/x/nine-lives/repo commit -m "bump plugin.json version"',
-  'gh issue create -R someone/nine-lives --title x --body "add `--json` output, see `${HOME}`"'].forEach((cmd) => check(`repo path + json is not a config edit: ${cmd}`, cc(cmd).d === 'allow', `${cc(cmd).d} ${cc(cmd).reason.slice(0, 80)}`));
+  'git -C /srv/x/nine-lives/repo commit -m "bump plugin.json version"'].forEach((cmd) => check(`repo path + json is not a config edit: ${cmd}`, cc(cmd).d === 'allow', `${cc(cmd).d} ${cc(cmd).reason.slice(0, 80)}`));
 clear();
 
 // allowCommands entry with a note; /nine-lives listing shows it; forget restores the default
@@ -526,6 +533,10 @@ lc(`git reset --hard; curl -H "Authorization: token ${FAKE.gh}" https://x`);
 check('log: key is redacted', (() => { const l = logLines().pop(); return !JSON.stringify(l).includes(FAKE.gh) && !JSON.stringify(l).includes(FAKE.gh.slice(4, 14)) && l.cmd.includes('[redacted]'); })(), JSON.stringify(logLines().pop()));
 lc('git reset --hard; curl -H "Authorization: Bearer abc123opaque" https://x');
 check('log: bearer token is redacted', (() => { const l = logLines().pop(); return !l.cmd.includes('abc123opaque') && l.cmd.includes('Bearer [redacted]'); })(), JSON.stringify(logLines().pop()));
+[['quoted bearer', 'git reset --hard; curl -H Authorization:Bearer "quotedtok9" x', 'quotedtok9'], ['-u user:pass', 'git reset --hard; curl -u bob:hunter2pw x', 'hunter2pw'],
+  ['X-Api-Key', 'git reset --hard; curl -H "X-Api-Key: apikeyval7" x', 'apikeyval7']].forEach(([n, cmd, v]) => {
+  lc(cmd); check(`log: ${n} is redacted`, (() => { const l = logLines().pop(); return !l.cmd.includes(v) && l.cmd.includes('[redacted]'); })(), JSON.stringify(logLines().pop()));
+});
 lc('cat /srv/app/secrets/db-password.txt');
 check('log: secret paths are not logged', (() => { const l = logLines().pop(); return l.rule === 'secret-read' && !l.cmd.includes('db-password') && l.cmd.includes('[secret-path]'); })(), JSON.stringify(logLines().pop()));
 lc('git reset --hard ' + 'x'.repeat(200));
@@ -541,7 +552,7 @@ fs.rmSync(path.join(LH, '.claude', 'nine-lives.json'));
 const stats = (...a) => cp.spawnSync('node', [GUARD, ...a], { encoding: 'utf8', env: { ...env, HOME: LH } });
 fs.appendFileSync(LOG, 'not json\n{"broken\n' + JSON.stringify({ ts: new Date(Date.now() - 30 * 86400000).toISOString(), rule: 'clean', decision: 'deny' }) + '\n');
 const so = stats('stats').stdout;
-check('stats: counts per rule and decision, last 7 days', /last 7 days/.test(so) && /reset-hard\s+4\s+0\s+0/.test(so) && /add-all\s+1\s+1\s+0/.test(so) && /pkill-pattern\s+0\s+0\s+1/.test(so), so);
+check('stats: counts per rule and decision, last 7 days', /last 7 days/.test(so) && /reset-hard\s+7\s+0\s+0/.test(so) && /add-all\s+1\s+1\s+0/.test(so) && /pkill-pattern\s+0\s+0\s+1/.test(so), so);
 check('stats: old entries and broken lines are skipped', !/\bclean\b/.test(so));
 check('stats: days argument and the /nine-lives stats route', /\bclean\s+1/.test(stats('stats', '60').stdout) && /last 60 days/.test(stats('config', 'stats', '60').stdout));
 check('stats: no log says so', /Nothing was denied/.test(cp.spawnSync('node', [GUARD, 'stats'], { encoding: 'utf8', env: { ...env, HOME: path.join(tmp, 'nolog') } }).stdout));
