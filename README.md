@@ -1,6 +1,4 @@
-<p><img src="assets/logo.svg" alt="nine-lives" width="320"></p>
-
-# nine-lives
+<h1><img src="assets/logo.svg" alt="nine-lives" width="320"></h1>
 
 Cats have nine lives. Your repo only has one, so this plugin makes sure Claude Code does not spend it.
 
