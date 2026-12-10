@@ -309,6 +309,7 @@ This is a set of guardrails, not a security audit. It catches the usual mistakes
 - `allowCommands` trusts what you write. A broad pattern is a broad hole.
 - Config edits always ask, but the check reads command text. A script that writes the config (`bash fix.sh`), a path built in a way the text does not show, or a tool outside Edit, Write and Bash can still change it. The six protected rules hold against an edit of the project file. Review changes to `.claude/nine-lives.json` in pull requests.
 - If you run Claude Code with permission prompts switched off, the prompt for a config edit may not appear.
+- Commands that name the plugin's own repo and mention "json" anywhere (`gh pr list -R you/nine-lives --json ...`) may ask as a config edit. See issue #7.
 - The guard is not a sandbox. A config file name built from character codes or decoded data (`chr()`, base64) is not seen. For untrusted code, use a container or a sandboxed user.
 
 ## Tests
