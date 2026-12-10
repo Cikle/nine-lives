@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="96" viewBox="0 0 320 96" role="img" aria-label="nine-lives, 9 of 9 lives">
+<style>.f{fill:#1f2328} @media (prefers-color-scheme:dark){.f{fill:#e6edf3}}</style>
+<g class="f">
+<path d="M6 30 L12 14 L19 27 Z M24 27 L31 14 L37 30 Z"/>
+<text x="2" y="64" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="38" font-weight="700">nine-lives</text>
+<rect x="4" y="78" width="14" height="10" rx="2"/><rect x="23" y="78" width="14" height="10" rx="2"/><rect x="42" y="78" width="14" height="10" rx="2"/><rect x="61" y="78" width="14" height="10" rx="2"/><rect x="80" y="78" width="14" height="10" rx="2"/><rect x="99" y="78" width="14" height="10" rx="2"/><rect x="118" y="78" width="14" height="10" rx="2"/><rect x="137" y="78" width="14" height="10" rx="2"/><rect x="156" y="78" width="14" height="10" rx="2"/>
+</g>
+</svg>

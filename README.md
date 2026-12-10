@@ -1,14 +1,6 @@
 # nine-lives
 
-<div align="center">
-<pre>
-   /\_/\
-  ( o.o )    nine-lives
-   > ^ <     guardrails for Claude Code
-  /     \
- (  | |  )   lives left: 9 / 9
-</pre>
-</div>
+<p><img src="assets/logo.svg" alt="nine-lives" width="320"></p>
 
 Cats have nine lives. Your repo only has one, so this plugin makes sure Claude Code does not spend it.
 
