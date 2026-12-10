@@ -1,5 +1,15 @@
 # nine-lives
 
+<div align="center">
+<pre>
+   /\_/\
+  ( o.o )    nine-lives
+   > ^ <     guardrails for Claude Code
+  /     \
+ (  | |  )   lives left: 9 / 9
+</pre>
+</div>
+
 Cats have nine lives. Your repo only has one, so this plugin makes sure Claude Code does not spend it.
 
 It teaches Claude a safe git workflow (a skill) and stops the dangerous commands before they run (hooks). Every rule is adjustable, so nobody gets blocked for something they have always done.
