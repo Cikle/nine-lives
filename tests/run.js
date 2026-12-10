@@ -9,7 +9,7 @@ const GUARD = path.join(__dirname, '..', 'hooks', 'guard.js');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-test-'));
 const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
   GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' };
-delete env.NINE_LIVES_OFF; delete env.NINE_LIVES_PROTECTED; delete env.CLAUDE_PROJECT_DIR;
+delete env.NINE_LIVES_OFF; delete env.NINE_LIVES_PROTECTED; delete env.NINE_LIVES_WARN_ONCE; delete env.CLAUDE_PROJECT_DIR;
 // An empty HOME keeps the machine's own ~/.claude/nine-lives.json out of the tests.
 // The old cases below were written when every rule blocked, which is what the strict preset does.
 const fakeHome = path.join(tmp, 'home');
@@ -277,6 +277,27 @@ const PRE = (preset) => ({ NINE_LIVES_PRESET: preset });
   check(`preset relaxed: ${cmd}`, c(cmd, rk, PRE('relaxed')).d === rl);
 });
 check('balanced warns on commit-main (context, no decision)', (() => { const r = c('git commit -m x', 'main'); return r.pd === undefined && r.ctx.includes('[commit-main]'); })());
+
+// warnOnce: a warn rule speaks once per session; deny and ask always show
+const WO = path.join(tmp, 'warn-once');
+fs.mkdirSync(WO, { recursive: true });
+const ws = (cmd, sid, x) => run('bash', { session_id: sid, tool_name: 'Bash', tool_input: { command: cmd } }, R.main, { NINE_LIVES_PRESET: '', TMPDIR: WO, ...(x || {}) });
+check('warnOnce: first warn in a session is shown', ws('git commit -m x', 's1').ctx.includes('[commit-main]'));
+check('warnOnce: same warn again in the session is silent', (() => { const r = ws('git commit -m x', 's1'); return r.pd === undefined && r.ctx === ''; })());
+check('warnOnce: another session sees it again', ws('git commit -m x', 's2').ctx.includes('[commit-main]'));
+check('warnOnce: deny is never deduped', ws('git reset --hard', 's1').d === 'deny' && ws('git reset --hard', 's1').d === 'deny');
+check('warnOnce: deny still shown with a seen warn', ws('git commit -m x; git reset --hard', 's1').d === 'deny');
+check('warnOnce: ask is never deduped', ws('git add -A', 's1').d === 'ask' && ws('git add -A', 's1').d === 'ask');
+check('warnOnce: NINE_LIVES_WARN_ONCE=0 shows it every time', ['a', 'b'].every(() => ws('git commit -m x', 's1', { NINE_LIVES_WARN_ONCE: '0' }).ctx.includes('[commit-main]')));
+put(path.join(R.main, '.claude', 'nine-lives.json'), { warnOnce: false });
+check('warnOnce: false in config shows it every time', ['a', 'b'].every(() => ws('git commit -m x', 's3').ctx.includes('[commit-main]')));
+put(path.join(R.main, '.claude', 'nine-lives.json'), { warnOnce: 'yes' });
+check('warnOnce: non-boolean is ignored with a warning', /"warnOnce" must be true or false/.test(ws('git commit -m x', 's4').ctx));
+fs.rmSync(path.join(R.main, '.claude'), { recursive: true, force: true });
+fs.writeFileSync(path.join(WO, 'nine-lives-warned-s5.json'), '{not json');
+check('warnOnce: corrupt state file -> warning shown, no crash', (() => { const r = ws('git commit -m x', 's5'); return r.status === 0 && r.ctx.includes('[commit-main]'); })());
+check('warnOnce: session id is sanitized into the file name', ws('git commit -m x', '../../evil').ctx.includes('[commit-main]') && fs.existsSync(path.join(WO, 'nine-lives-warned-evil.json')));
+check('warnOnce: no session id -> shown every time', ['a', 'b'].every(() => ws('git commit -m x', undefined).ctx.includes('[commit-main]')));
 
 // each mode, for 3 rules
 [['reset-hard', 'git reset --hard', 'feat'], ['push-main', 'git push origin main', 'feat'], ['add-all', 'git add -A', 'feat']].forEach(([id, cmd, rk]) => {
