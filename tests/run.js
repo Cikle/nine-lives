@@ -1,0 +1,451 @@
+'use strict';
+// Feeds sample hook JSON to hooks/guard.js and checks the decision.
+const cp = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const GUARD = path.join(__dirname, '..', 'hooks', 'guard.js');
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-test-'));
+const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
+  GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' };
+delete env.NINE_LIVES_OFF; delete env.NINE_LIVES_PROTECTED; delete env.CLAUDE_PROJECT_DIR;
+// An empty HOME keeps the machine's own ~/.claude/nine-lives.json out of the tests.
+// The old cases below were written when every rule blocked, which is what the strict preset does.
+const fakeHome = path.join(tmp, 'home');
+fs.mkdirSync(fakeHome, { recursive: true });
+env.HOME = fakeHome; env.NINE_LIVES_PRESET = 'strict'; env.NINE_LIVES_WARN_EVERY = '1';
+
+const g = (dir, ...a) => cp.execFileSync('git', ['-C', dir, ...a], { env, stdio: 'ignore' });
+function repo(name, branch) {
+  const dir = path.join(tmp, name, 'proj');
+  fs.mkdirSync(dir, { recursive: true });
+  g(dir, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'one\n');
+  g(dir, 'add', 'a.txt'); g(dir, 'commit', '-q', '-m', 'init');
+  if (branch) g(dir, 'switch', '-q', '-c', branch);
+  return dir;
+}
+// Fake keys are built from pieces so this file holds no complete key-looking string.
+const FAKE = {
+  aws: 'AKIA' + 'ABCDEFGHIJKLMNOP',
+  gh: 'ghp_' + 'Zx9Kq2Lm4Nv7Bc1Dw5Er8Ty3Uo6Ip0As2Fg4H',
+  ant: 'sk-ant-' + 'api03-Qw8Er5Ty2Ui9Op1As4Df7Gh3Jk6Lz0Xc',
+  generic: 'Zq8vN3mT7pLx2WcR9bYd5kHs',
+  unq: 'Rt6Yh1Uj8Ik3Ol5Pe9Wq2Az4Sx7C',
+  pw: 'Hn7Bv4Gc2Fx9Dz6',
+};
+const R = {
+  feat: repo('feat', 'feature-x'),
+  main: repo('main', null),
+  dirty: repo('dirty', 'feature-x'),
+  clean: repo('clean', 'feature-x'),
+  sec: repo('sec', 'feature-x'),
+  envf: repo('envf', 'feature-x'),
+  ok: repo('ok', 'feature-x'),
+};
+fs.writeFileSync(path.join(R.dirty, 'a.txt'), 'changed\n');
+fs.mkdirSync(path.join(R.sec, 'src'));
+fs.writeFileSync(path.join(R.sec, 'src', 'config.js'), `const a = 1;\nconst key = "${FAKE.aws}";\nconst t = '${FAKE.gh}';\nconst c = "${FAKE.ant}";\nconst password = "${FAKE.generic}";\n`);
+fs.writeFileSync(path.join(R.sec, 'src', 'deploy.sh'), `export AWS_SECRET_ACCESS_KEY=${FAKE.unq}\nDB=postgres://admin:${FAKE.pw}@db.internal/app\n`);
+g(R.sec, 'add', 'src/config.js', 'src/deploy.sh');
+fs.writeFileSync(path.join(R.envf, '.env'), 'X=1\n');
+g(R.envf, 'add', '-f', '.env');
+fs.writeFileSync(path.join(R.ok, 'b.txt'), 'hello\nconst token = process.env.TOKEN;\n');
+g(R.ok, 'add', 'b.txt');
+
+function run(mode, input, dir, extraEnv) {
+  const r = cp.spawnSync('node', [GUARD, mode], {
+    input: JSON.stringify({ cwd: dir, ...input }), encoding: 'utf8',
+    env: { ...env, CLAUDE_PROJECT_DIR: dir, ...(extraEnv || {}) },
+  });
+  let d = 'allow'; let reason = ''; let ctx = '';
+  if (r.stdout.trim()) {
+    const o = JSON.parse(r.stdout).hookSpecificOutput;
+    d = o.permissionDecision || 'allow'; reason = o.permissionDecisionReason || ''; ctx = o.additionalContext || '';
+  }
+  return { d, reason, ctx, status: r.status, pd: r.stdout.trim() ? JSON.parse(r.stdout).hookSpecificOutput.permissionDecision : undefined };
+}
+const bash = (command, repoKey) => run('bash', { tool_name: 'Bash', tool_input: { command } }, R[repoKey || 'feat']);
+
+const BLOCK = [
+  ['git push --force', 'git push --force origin feature-x'],
+  ['git push -f', 'git push -f origin feature-x'],
+  ['git push -fu cluster', 'git push -fu origin feature-x'],
+  ['git push +refspec', 'git push origin +feature-x'],
+  ['git push --mirror', 'git push --mirror origin'],
+  ['git push -f extra spaces', 'git   push    -f   origin  feature-x'],
+  ['git push -f via bash -c', "bash -c 'git push -f origin feature-x'"],
+  ['git push -f via sh -c dq', 'sh -c "git push --force"'],
+  ['git push -f via eval', 'eval "git push -f"'],
+  ['git push -f in subshell', 'echo ok; (git push -f)'],
+  ['git push -f after &&', 'npm test && git push -f origin feature-x'],
+  ['git push -f via $()', 'echo $(git push -f)'],
+  ['git push -f absolute path', '/usr/bin/git push -f'],
+  ['git push -f backslash', '\\git push -f'],
+  ['git push -f env prefix', 'GIT_TRACE=1 git push -f'],
+  ['git push -f sudo', 'sudo git push -f'],
+  ['git -C push -f', 'git -C . push -f origin feature-x'],
+  ['git alias via -c', 'git -c alias.p=push p -f'],
+  ['git config alias', 'git config alias.pf "push -f"'],
+  ['git push origin main', 'git push origin main'],
+  ['git push HEAD:main', 'git push origin HEAD:main'],
+  ['git push feature:master', 'git push origin feature-x:master'],
+  ['git push delete main', 'git push origin :main'],
+  ['git push --all', 'git push --all origin'],
+  ['bare git push on main', 'git push', 'main'],
+  ['git push origin HEAD on main', 'git push origin HEAD', 'main'],
+  ['git push --no-verify', 'git push --no-verify origin feature-x'],
+  ['git reset --hard', 'git reset --hard HEAD~1'],
+  ['git clean -fd', 'git clean -fd'],
+  ['git clean --force', 'git clean --force -x'],
+  ['git branch -D', 'git branch -D old'],
+  ['git branch -d -f', 'git branch -d -f old'],
+  ['git checkout -- . dirty', 'git checkout -- .', 'dirty'],
+  ['git checkout . dirty', 'git checkout .', 'dirty'],
+  ['git checkout -f dirty', 'git checkout -f other', 'dirty'],
+  ['git restore . dirty', 'git restore .', 'dirty'],
+  ['git restore --worktree . dirty', 'git restore --worktree .', 'dirty'],
+  ['rm -rf root', 'rm -rf /'],
+  ['rm -rf /*', 'rm -rf /*'],
+  ['rm -rf home', 'rm -rf ~'],
+  ['rm -rf ~/x', 'rm -rf ~/projects'],
+  ['rm -rf parent', 'rm -rf ..'],
+  ['rm -rf ../x', 'rm -rf ../other'],
+  ['rm -rf /etc', 'rm -rf /etc/nginx'],
+  ['rm -fr clustered', 'rm -fr /var/lib/x'],
+  ['rm --recursive', 'rm --recursive --force /usr/local'],
+  ['rm -rf project itself', 'rm -rf .'],
+  ['rm -rf .git', 'rm -rf .git'],
+  ['rm -rf variable', 'rm -rf $HOME/x'],
+  ['rm -rf via bash -c', 'bash -c "rm -rf /etc"'],
+  ['git commit --no-verify', 'git commit --no-verify -m "x"'],
+  ['git commit -n', 'git commit -n -m "x"'],
+  ['git commit on main', 'git commit -m "x"', 'main'],
+  ['git commit --amend on main', 'git commit --amend --no-edit', 'main'],
+  ['git rebase on main', 'git rebase -i HEAD~3', 'main'],
+  ['git filter-branch', 'git filter-branch --tree-filter x'],
+  ['git add -A', 'git add -A'],
+  ['git add --all', 'git add --all'],
+  ['git add .', 'git add .'],
+  ['git add .env', 'git add .env'],
+  ['cat .env', 'cat .env'],
+  ['cat .env.local', 'cat .env.local'],
+  ['less .env.production', 'less config/.env.production'],
+  ['head .env', 'head -n 5 .env'],
+  ['grep in .env', 'grep KEY .env'],
+  ['cat pem', 'cat certs/server.pem'],
+  ['cat id_rsa', 'cat ~/.ssh/id_rsa'],
+  ['cat id_ed25519', 'cat ~/.ssh/id_ed25519'],
+  ['cat credentials.json', 'cat credentials.json'],
+  ['cat < .env', 'cat < .env'],
+  ['bash -c cat .env', "bash -c 'cat .env'"],
+  ['source .env', 'source .env'],
+  ['printenv', 'printenv'],
+  ['echo secret var', 'echo $API_KEY'],
+  ['echo secret var braces', 'echo "token: ${GITHUB_TOKEN}"'],
+  ['git show secret file', 'git show HEAD:.env'],
+  ['gh pr merge --admin', 'gh pr merge 5 --admin'],
+  ['gh repo delete', 'gh repo delete foo/bar --yes'],
+  ['abbreviated --har', 'git reset --har'],
+  ['abbreviated --no-verif', 'git commit --no-verif -m x'],
+  ['abbreviated --forc clean', 'git clean --forc'],
+  ['abbreviated push --no-verif', 'git push --no-verif origin feature-x'],
+  ['core.hooksPath via -c', 'git -c core.hooksPath=/dev/null commit -m x'],
+  ['core.hooksPath via config', 'git config core.hooksPath /dev/null'],
+  ['timeout wrapper', 'timeout 10 git push -f'],
+  ['redirect without spaces', 'cat<.env'],
+  ['update-ref -d', 'git update-ref -d refs/heads/main'],
+  ['reflog expire', 'git reflog expire --all'],
+  ['prod.env file', 'cat config/prod.env'],
+  ['commit with secrets staged', 'git commit -m "add config"', 'sec'],
+  ['commit with .env staged', 'git commit -m "add env"', 'envf'],
+  ['commit -a with secrets staged', 'git commit -am "x"', 'sec'],
+  ['push glob refspec', "git push origin 'refs/heads/*:refs/heads/*'"],
+  ['gh auth token', 'gh auth token'],
+  ['grep file .env after pattern', 'grep -n KEY .env'],
+];
+const ASK = [
+  ['git push --force-with-lease', 'git push --force-with-lease origin feature-x'],
+  ['gh pr merge', 'gh pr merge 12 --merge'],
+];
+const ALLOW = [
+  ['git status', 'git status'],
+  ['git push feature', 'git push origin feature-x'],
+  ['git push -u HEAD on feature', 'git push -u origin HEAD'],
+  ['bare git push on feature', 'git push'],
+  ['git diff', 'git diff --stat'],
+  ['git log', 'git log --oneline -5'],
+  ['git switch -c', 'git switch -c new-thing'],
+  ['switch then commit on main (clean)', 'git switch -c fix-1 && git commit -m "x"', 'main'],
+  ['git add file', 'git add src/app.js'],
+  ['git add .env.example', 'git add .env.example'],
+  ['git commit clean staged', 'git commit -m "add b"', 'ok'],
+  ['git commit with nothing staged', 'git commit -m "msg with git push -f in it"'],
+  ['git branch -d', 'git branch -d old'],
+  ['git clean -n', 'git clean -n'],
+  ['git reset --soft', 'git reset --soft HEAD~1'],
+  ['git restore --staged .', 'git restore --staged .', 'dirty'],
+  ['git checkout . with clean tree', 'git checkout .'],
+  ['git restore one file', 'git restore a.txt', 'dirty'],
+  ['git stash', 'git stash'],
+  ['git rebase on feature', 'git rebase main'],
+  ['grep src', 'grep foo src/'],
+  ['grep -r', 'grep -rn "API_KEY" .'],
+  ['cat README', 'cat README.md'],
+  ['cat .env.example', 'cat .env.example'],
+  ['cat id_rsa.pub', 'cat ~/.ssh/id_rsa.pub'],
+  ['ls .env (metadata only)', 'ls -l .env'],
+  ['rm -rf node_modules', 'rm -rf node_modules'],
+  ['rm -rf dist/', 'rm -rf ./dist/'],
+  ['rm single file', 'rm notes.txt'],
+  ['npm test', 'npm test && npm run lint'],
+  ['echo plain', 'echo hello world'],
+  ['echo PATH', 'echo $PATH'],
+  ['printenv HOME', 'printenv HOME'],
+  ['commit message heredoc', 'git commit -m "$(cat <<\'EOF\'\nfix: git push -f docs\n\nbody\nEOF\n)"'],
+  ['commit message mentions force', 'git commit -m "explain git push --force and .env"'],
+  ['git diff -- file', 'git diff -- src/app.js'],
+  ['gh pr create', 'gh pr create --title x --body y'],
+  ['gh pr checks', 'gh pr checks 12'],
+  ['grep pattern mentions .env', 'grep -rn "\\.env" src'],
+  ['rg pattern mentions process.env', "rg 'process.env' src"],
+];
+
+let pass = 0; let fail = 0;
+const check = (label, ok, extra) => { if (ok) pass++; else { fail++; console.log(`FAIL ${label}${extra ? ' :: ' + extra : ''}`); } };
+
+BLOCK.forEach(([n, c, rk]) => { const r = bash(c, rk); check(`block: ${n}`, r.d === 'deny' && r.status === 0 && r.reason.includes('Instead:'), `${c} -> ${r.d}`); });
+ASK.forEach(([n, c, rk]) => { const r = bash(c, rk); check(`ask: ${n}`, r.d === 'ask', `${c} -> ${r.d}`); });
+ALLOW.forEach(([n, c, rk]) => { const r = bash(c, rk); check(`allow: ${n}`, r.d === 'allow', `${c} -> ${r.d} ${r.reason.slice(0, 120)}`); });
+const nBlock = BLOCK.length; const nAllow = ALLOW.length; const nAsk = ASK.length;
+
+// Read / Grep guard
+const READ_BLOCK = ['/p/.env', '/p/.env.local', '/home/u/.ssh/id_rsa', '/p/certs/key.pem', '/p/credentials.json', '/p/secrets/token.txt', '/home/u/.aws/credentials'];
+const READ_ALLOW = ['/p/README.md', '/p/.env.example', '/p/src/env.js', '/home/u/.ssh/id_rsa.pub', '/p/docs/secrets-policy.md'];
+READ_BLOCK.forEach((f) => { const r = run('read', { tool_name: 'Read', tool_input: { file_path: f } }, R.feat); check(`read block ${f}`, r.d === 'deny', r.d); });
+READ_ALLOW.forEach((f) => { const r = run('read', { tool_name: 'Read', tool_input: { file_path: f } }, R.feat); check(`read allow ${f}`, r.d === 'allow', r.d); });
+check('grep tool on .env path', run('read', { tool_name: 'Grep', tool_input: { pattern: 'x', path: '/p/.env' } }, R.feat).d === 'deny');
+check('grep tool with glob .env*', run('read', { tool_name: 'Grep', tool_input: { pattern: 'x', glob: '.env' } }, R.feat).d === 'deny');
+check('grep tool glob **/.env*', run('read', { tool_name: 'Grep', tool_input: { pattern: 'x', glob: '**/.env*' } }, R.feat).d === 'deny');
+check('grep tool glob *.{env,pem}', run('read', { tool_name: 'Grep', tool_input: { pattern: 'x', glob: '*.{env,pem}' } }, R.feat).d === 'deny');
+check('grep tool glob *.js', run('read', { tool_name: 'Grep', tool_input: { pattern: 'x', glob: '*.js' } }, R.feat).d === 'allow');
+check('grep tool normal', run('read', { tool_name: 'Grep', tool_input: { pattern: 'x', path: '/p/src' } }, R.feat).d === 'allow');
+
+// Secret scan masks values and names file:line
+const sr = bash('git commit -m "add config"', 'sec');
+check('scan names file and line', /src\/config\.js:2 /.test(sr.reason) && /src\/config\.js:3 /.test(sr.reason) && /src\/config\.js:4 /.test(sr.reason) && /src\/config\.js:5 /.test(sr.reason), sr.reason);
+check('scan finds unquoted export and URL password', /deploy\.sh:1 /.test(sr.reason) && /deploy\.sh:2 /.test(sr.reason), sr.reason);
+Object.entries(FAKE).forEach(([k, v]) => {
+  check(`scan masks ${k}: full value absent`, !sr.reason.includes(v));
+  check(`scan masks ${k}: tail absent`, !sr.reason.includes(v.slice(-8)));
+});
+check('scan: clean staged diff does not mention secrets', bash('git commit -m x', 'ok').d === 'allow');
+
+// /tmp is allowed for rm -rf only when the project itself is not inside the temp dir
+// The project dir is built here, not taken from the repo location, so the test passes from any path.
+// It is never created: the guard only compares paths. The home dir is assumed to be outside the temp dir.
+const outside = path.join(os.homedir(), 'nl-test-project');
+check('rm -rf under /tmp allowed for a project outside /tmp',
+  run('bash', { tool_name: 'Bash', tool_input: { command: 'rm -rf ' + path.join(os.tmpdir(), 'sa-scratch-dir') } }, outside, { CLAUDE_PROJECT_DIR: outside }).d === 'allow');
+
+// Off switches
+check('NINE_LIVES_OFF=force-push allows -f', run('bash', { tool_name: 'Bash', tool_input: { command: 'git push -f origin feature-x' } }, R.feat, { NINE_LIVES_OFF: 'force-push' }).d === 'allow');
+fs.writeFileSync(path.join(R.feat, '.nine-lives.json'), '{"off":["add-all"]}');
+check('.nine-lives.json turns rule off', bash('git add -A').d === 'allow');
+check('.nine-lives.json leaves others on', bash('git reset --hard').d === 'deny');
+fs.rmSync(path.join(R.feat, '.nine-lives.json'));
+
+// ---------- configuration ----------
+const CFG = path.join(R.feat, '.claude', 'nine-lives.json');
+const UCFG = path.join(fakeHome, '.claude', 'nine-lives.json');
+const put = (file, v) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, typeof v === 'string' ? v : JSON.stringify(v)); };
+const clear = () => { [CFG, UCFG].forEach((f) => fs.rmSync(f, { force: true })); };
+// c(cmd, repoKey, extraEnv): runs with no preset env var, so the built-in default (balanced) applies
+const c = (cmd, rk, x) => run('bash', { tool_name: 'Bash', tool_input: { command: cmd } }, R[rk || 'feat'], { NINE_LIVES_PRESET: '', ...(x || {}) });
+
+// presets differ
+const PRE = (preset) => ({ NINE_LIVES_PRESET: preset });
+[['git push origin main', 'feat', 'deny', 'ask', 'ask'],
+  ['git add -A', 'feat', 'deny', 'ask', 'allow'],
+  ['git commit -m x', 'main', 'deny', 'allow', 'allow'],
+  ['git reset --hard', 'feat', 'deny', 'deny', 'ask'],
+  ['git push -f origin feature-x', 'feat', 'deny', 'deny', 'ask']].forEach(([cmd, rk, s, b, rl]) => {
+  check(`preset strict: ${cmd}`, c(cmd, rk, PRE('strict')).d === s);
+  check(`preset balanced: ${cmd}`, c(cmd, rk, PRE('balanced')).d === b);
+  check(`default is balanced: ${cmd}`, c(cmd, rk).d === b);
+  check(`preset relaxed: ${cmd}`, c(cmd, rk, PRE('relaxed')).d === rl);
+});
+check('balanced warns on commit-main (context, no decision)', (() => { const r = c('git commit -m x', 'main'); return r.pd === undefined && r.ctx.includes('[commit-main]'); })());
+
+// each mode, for 3 rules
+[['reset-hard', 'git reset --hard', 'feat'], ['push-main', 'git push origin main', 'feat'], ['add-all', 'git add -A', 'feat']].forEach(([id, cmd, rk]) => {
+  [['off', 'allow'], ['warn', 'allow'], ['ask', 'ask'], ['block', 'deny']].forEach(([mode, want]) => {
+    put(CFG, { rules: { [id]: mode } });
+    const r = c(cmd, rk);
+    check(`mode ${mode} for ${id}`, r.d === want, `${r.d}`);
+    if (mode === 'warn') check(`warn for ${id}: context only, no permissionDecision`, r.pd === undefined && r.ctx.includes(`[${id}]`));
+    if (mode === 'off') check(`off for ${id}: silent`, r.pd === undefined && r.ctx === '');
+    if (mode === 'ask' || mode === 'block') {
+      const last = r.reason.trim().split('\n').pop();
+      check(`${mode} message for ${id} ends with the config line`, last.startsWith('To change this:') && last.includes(`{"rules":{"${id}":"off"}}`), last);
+    }
+  });
+});
+clear();
+
+// merge order: defaults < user < legacy .nine-lives.json < project < env
+put(UCFG, { rules: { 'reset-hard': 'warn' } });
+check('user file changes a default', c('git reset --hard').d === 'allow');
+put(CFG, { rules: { 'reset-hard': 'block' } });
+check('project beats user', c('git reset --hard').d === 'deny');
+check('env beats project', c('git reset --hard', 'feat', { NINE_LIVES_OFF: 'reset-hard' }).d === 'allow');
+clear();
+put(UCFG, { preset: 'relaxed' }); put(CFG, { preset: 'strict' });
+check('project preset beats user preset', c('git add -A').d === 'deny');
+put(UCFG, { preset: 'strict', rules: { 'add-all': 'off' } }); put(CFG, { preset: 'relaxed' });
+check('explicit rule in user file survives a later preset', c('git add -A').d === 'allow');
+check('config shows the source of each value', (() => {
+  const o = cp.spawnSync('node', [GUARD, 'config'], { cwd: R.feat, encoding: 'utf8', env: { ...env, NINE_LIVES_PRESET: '', CLAUDE_PROJECT_DIR: R.feat } }).stdout;
+  return /preset: relaxed\s+\(from project\)/.test(o) && /add-all\s+off\s+user/.test(o) && /reset-hard\s+ask\s+preset relaxed/.test(o);
+})());
+clear();
+
+// allowCommands
+put(CFG, { allowCommands: ['git push --force origin feat/*'] });
+check('allowCommands lets a matching command through', c('git push --force origin feat/login').d === 'allow');
+check('allowCommands: other branch still blocked', c('git push --force origin main').d === 'deny');
+check('allowCommands: the glob does not cross &&', c('git push --force origin feat/a && git reset --hard').d === 'deny');
+check('allowCommands: chained allowed part passes, rest judged alone', c('npm test && git push --force origin feat/a').d === 'allow');
+put(CFG, { allowCommands: ['/^git push -f origin release-\\d+$/'] });
+check('allowCommands regex form', c('git push -f origin release-12').d === 'allow' && c('git push -f origin release-12x').d === 'deny');
+put(CFG, { allowCommands: ['rm -rf /etc/x'] });
+check('project allowCommands cannot bypass a floor rule', c('rm -rf /etc/x').d === 'deny');
+clear(); put(UCFG, { allowCommands: ['rm -rf /etc/x'] });
+check('user allowCommands can', c('rm -rf /etc/x').d === 'allow');
+clear();
+
+// protectedBranches, secretFiles, ignorePaths
+put(CFG, { protectedBranches: ['release'] });
+check('protectedBranches replaces the default list', c('git push origin release', 'feat', PRE('strict')).d === 'deny' && c('git push origin main', 'feat', PRE('strict')).d === 'allow');
+put(CFG, { secretFiles: ['*.vault', 'ops/keys/**'] });
+check('secretFiles adds patterns', c('cat prod.vault').d === 'deny' && c('cat ops/keys/a.txt').d === 'deny' && c('cat notes.txt').d === 'allow');
+put(CFG, { rules: { 'secret-read': 'off' } });
+check('project file cannot switch off secret-read, only to ask', c('cat .env').d === 'ask' && c('cat .env').reason.includes('cannot switch off secret-read'));
+clear(); put(UCFG, { rules: { 'secret-read': 'off' } });
+check('user file can switch off secret-read', c('cat .env').d === 'allow');
+clear();
+put(path.join(R.sec, '.claude', 'nine-lives.json'), { ignorePaths: ['src/**'] });
+check('ignorePaths: fixtures skip the secret scan', c('git commit -m x', 'sec').d === 'allow');
+put(path.join(R.sec, '.claude', 'nine-lives.json'), { ignorePaths: ['src/deploy.sh'] });
+check('ignorePaths: only the named file is skipped', (() => { const r = c('git commit -m x', 'sec'); return r.d === 'deny' && r.reason.includes('config.js') && !r.reason.includes('deploy.sh:'); })());
+fs.rmSync(path.join(R.sec, '.claude'), { recursive: true, force: true });
+
+// invalid config: one warning, defaults used, no crash
+put(CFG, '{ "rules": nope');
+const bj = c('git reset --hard');
+check('invalid JSON: warns once, falls back to defaults', bj.d === 'deny' && bj.status === 0 && /ignoring \.claude\/nine-lives\.json/.test(bj.reason) && (bj.reason.match(/ignoring/g) || []).length === 1);
+check('invalid JSON: harmless command still runs and Claude gets the warning', (() => { const r = c('git status'); return r.d === 'allow' && r.status === 0 && /ignoring \.claude\/nine-lives\.json/.test(r.ctx); })());
+put(CFG, '[1,2]');
+check('invalid config: array at top level', /top level must be a JSON object/.test(c('git status').ctx));
+put(CFG, { rules: { 'reset-hard': 'sometimes', 'no-such-rule': 'off', 'add-all': 'off' }, preset: 'loud' });
+const bk = c('git add -A');
+check('bad keys are ignored with a warning, good keys still apply', bk.d === 'allow' && /sometimes/.test(bk.ctx) && /no-such-rule/.test(bk.ctx) && /loud/.test(bk.ctx) && c('git reset --hard').d === 'deny');
+put(CFG, { allowCommands: ['/(unclosed/'] });
+check('bad allowCommands regex is skipped with a warning', /not a valid regex/.test(c('git status').ctx));
+clear();
+check('warnings are throttled when NINE_LIVES_WARN_EVERY is unset', (() => {
+  put(CFG, '{bad');
+  const x = { NINE_LIVES_WARN_EVERY: '', TMPDIR: path.join(tmp, 'throttle') };
+  fs.mkdirSync(x.TMPDIR, { recursive: true });
+  const a = c('git status', 'feat', x); const b = c('git status', 'feat', x);
+  return /ignoring/.test(a.ctx) && b.ctx === '';
+})());
+clear();
+
+// review findings: allowCommands cannot be stretched, project ignorePaths cannot hide secret files
+put(CFG, { allowCommands: ['/git log/', 'git push origin feat*', 'echo *'] });
+check('regex allowCommands is anchored: no compound bypass', c('git log; git push --force origin x').d === 'deny' && c('git log').d === 'allow');
+check('glob * does not match spaces or flags', c('git push origin feat --force origin main').d === 'deny');
+check('allowCommands does not leak into $( )', c('echo $(git push --force origin main)').d === 'deny');
+put(CFG, { allowCommands: ['git push --force **'] });
+check('** matches anything, including spaces', c('git push --force origin feat/x main').d === 'allow');
+put(CFG, { ignorePaths: ['*'] });
+check('project ignorePaths cannot hide a secret-type file from git add', c('git add .env').d === 'deny');
+put(CFG, { secretFiles: ['config/prod.json'] });
+check('secretFiles with a slash matches absolute and dotted paths', c(`cat ${R.feat}/config/prod.json`).d === 'deny' && c('cat ./foo/../config/prod.json').d === 'deny' && c('cat config/prod.json').d === 'deny');
+put(CFG, { protectedBranches: [] });
+check('empty protectedBranches is ignored with a warning', c('git push origin main', 'feat', PRE('strict')).d === 'deny');
+clear();
+
+// config edits always ask, even with relaxed preset and every rule off
+put(UCFG, { preset: 'relaxed', off: ['all'] });
+const edit = (file, tool) => run('edit', { tool_name: tool || 'Edit', tool_input: { file_path: file } }, R.feat, { NINE_LIVES_PRESET: '', NINE_LIVES_OFF: 'all' });
+const EDITS = [CFG, path.join(R.feat, '.nine-lives.json'), UCFG, path.join(R.feat, 'sub', '..', '.claude', 'nine-lives.json'), 'other/dir/nine-lives.json'];
+EDITS.forEach((f) => ['Edit', 'Write', 'MultiEdit'].forEach((t) => { const r = edit(f, t); check(`config edit asks: ${t} ${path.basename(f)}`, r.d === 'ask' && r.reason.includes('config-edit') && r.reason.includes('cannot be switched off'), r.d); }));
+check('edit of another file is not asked', edit(path.join(R.feat, 'src', 'a.js')).d === 'allow' && edit(path.join(R.feat, '.claude', 'settings.json')).d === 'allow');
+fs.mkdirSync(path.join(R.feat, 'lnk'), { recursive: true });
+fs.rmSync(path.join(R.feat, 'lnk', 'x.json'), { force: true });
+fs.symlinkSync(CFG, path.join(R.feat, 'lnk', 'x.json'));
+check('edit through a symlink asks', edit(path.join(R.feat, 'lnk', 'x.json')).d === 'ask');
+const cc = (cmd) => run('bash', { tool_name: 'Bash', tool_input: { command: cmd } }, R.feat, { NINE_LIVES_PRESET: '', NINE_LIVES_OFF: 'all' });
+const BASH_ASK = ['echo {} > .claude/nine-lives.json', 'echo "{}" >> ~/.claude/nine-lives.json', "sed -i 's/ask/off/' .claude/nine-lives.json",
+  'cp /tmp/x .claude/nine-lives.json', 'mv /tmp/x .claude/nine-lives.json', 'echo {} | tee .claude/nine-lives.json', 'tee .nine-lives.json < /tmp/x',
+  `node -e "require('fs').writeFileSync('.claude/nine-lives.json','{}')"`, `python3 -c "open('.claude/nine-lives.json','w').write('{}')"`,
+  `python3 -c "open('.claude/nine-'+'lives.json','w').write('{}')"`, 'echo {} > .claude/nine-l*.json', 'echo {} > .claude/nine-live?.json', 'echo {} > .claude/n"ine-li"ves.json',
+  'a=nine; b=lives; echo {} > .claude/$a-$b.json', 'echo {} > .claude/nine-{lives,x}.json', 'bash -c "echo {} > .claude/nine-lives.json"', 'rm .claude/nine-lives.json',
+  'rm -rf .claude', 'mv .claude /tmp/old', 'cat x > $(echo .claude/nine-lives.json)', 'git checkout -- .claude/nine-lives.json', 'ln -sf /tmp/x .claude/nine-lives.json',
+  'cat /tmp/x > .claude/*.json', 'truncate -s 0 .claude/nine-lives.json', 'dd if=/tmp/x of=.claude/nine-lives.json', 'install -m 644 /tmp/x .claude/nine-lives.json',
+  'node "/p/hooks/guard.js" config forget force-push', 'cat .claude/nine-lives.json; rm .claude/nine-lives.json', 'perl -pi -e "s/ask/off/" .claude/nine-lives.json',
+  'cat .claude/nine-lives.json > /tmp/y',
+  // names built at runtime (review finding)
+  'a=nin; echo x > .claude/${a}e-lives.json', 'a=.ni; echo x > ${a}ne-lives.json', 'echo x > .claude/nin{e}-lives.json', 'echo x > .claude/ni$(echo ne)-lives.json',
+  'f=.claude/n; echo x > ${f}ine-lives.json', 'printf x | dd of=.claude/$(printf nin)e-lives.json', 'cd .claude; echo x > ni$(echo ne)-lives.json'];
+check('edit with other tool shapes asks (path, edits[], upper case)', ['path', 'notebook_path'].every((k) => run('edit', { tool_name: 'X', tool_input: { [k]: CFG } }, R.feat).d === 'ask')
+  && run('edit', { tool_name: 'MultiEdit', tool_input: { file_path: 'a.js', edits: [{ file_path: CFG }] } }, R.feat).d === 'ask'
+  && run('edit', { tool_name: 'Write', tool_input: { file_path: path.join(R.feat, '.claude', 'NINE-LIVES.json') } }, R.feat).d === 'ask');
+BASH_ASK.forEach((cmd) => { const r = cc(cmd); check(`bash config write asks: ${cmd}`, r.d === 'ask' && r.reason.includes('config-edit'), r.d); });
+['cat .claude/nine-lives.json', 'ls -l .claude/nine-lives.json', 'grep rules .claude/nine-lives.json', 'git status', 'ls .claude', 'cat .claude/nine-lives.json 2>/dev/null',
+  'git diff .claude/nine-lives.json', 'git show HEAD:.claude/nine-lives.json', 'git add src/a.js .claude/settings.json'].forEach((cmd) => check(`bash reading config does not ask: ${cmd}`, cc(cmd).d === 'allow', cc(cmd).d));
+clear();
+
+// allowCommands entry with a note; /nine-lives listing shows it; forget restores the default
+put(CFG, { allowCommands: [{ pattern: 'git push --force origin feat/*', note: 'user allowed on 2026-12-10: force-push own feature branches' }, 'git push -f origin hot/*'] });
+check('allowCommands matches through 2>&1 and > file', c('git push --force origin feat/a 2>&1').d === 'allow' && c('git push --force origin feat/a > /tmp/o.txt').d === 'allow' && c('git push --force origin feat/a 2>&1 | tail -3').d === 'allow');
+check('allowCommands object with note works', c('git push --force origin feat/a').d === 'allow' && c('git push -f origin hot/a').d === 'allow' && c('git push --force origin main').d === 'deny');
+const cfgOut = (...a) => cp.spawnSync('node', [GUARD, 'config', ...a], { cwd: R.feat, encoding: 'utf8', env: { ...env, NINE_LIVES_PRESET: '', CLAUDE_PROJECT_DIR: R.feat } }).stdout;
+check('listing shows allowances with their note', /git push --force origin feat\/\*\s+\[project\]\s+note: user allowed on 2026-12-10: force-push own feature branches/.test(cfgOut()));
+put(CFG, { allowCommands: [{ pattern: 'x', note: 5 }] });
+check('bad note type is ignored with a warning', /allowCommands" must be a list/.test(c('git status').ctx));
+put(CFG, { allowCommands: [{ pattern: 'git push --force origin feat/*', note: 'n' }, 'git push -f origin hot/*'], rules: { 'reset-hard': 'off', 'add-all': 'warn' }, off: ['clean', 'branch-delete'], preset: 'strict' });
+check('forget pattern', /forgot/.test(cfgOut('forget', 'git push --force origin feat/*')) && c('git push --force origin feat/a').d === 'deny' && c('git push -f origin hot/a').d === 'allow');
+check('forget keeps other keys', JSON.parse(fs.readFileSync(CFG, 'utf8')).preset === 'strict');
+check('forget rule restores the preset default', c('git reset --hard').d === 'allow' && /forgot/.test(cfgOut('forget', 'reset-hard')) && c('git reset --hard').d === 'deny');
+check('forget rule also drops it from the off list', c('git clean -fd').d === 'allow' && /forgot/.test(cfgOut('forget', 'clean')) && c('git clean -fd').d === 'deny' && c('git branch -D x').d === 'allow');
+check('forget unknown entry changes nothing', /nothing to forget/.test(cfgOut('forget', 'no-such')));
+put(UCFG, { allowCommands: ['rm -rf /etc/x'] });
+check('forget without --user leaves the user file alone', /nothing to forget/.test(cfgOut('forget', 'rm -rf /etc/x')) && c('rm -rf /etc/x').d === 'allow');
+check('forget --user works', /forgot/.test(cfgOut('forget', 'rm -rf /etc/x', '--user')) && c('rm -rf /etc/x').d === 'deny');
+put(CFG, '{bad');
+check('forget refuses an invalid file', /not valid JSON/.test(cfgOut('forget', 'add-all')) && fs.readFileSync(CFG, 'utf8') === '{bad');
+clear();
+// block message tells Claude to ask the user first
+const bm = c('git reset --hard');
+check('block message asks the user once / project / keep blocking', bm.reason.includes('Allow this once, always for this project, or keep blocking?') && bm.reason.trim().split('\n').pop().startsWith('To change this:'));
+check('ask message says approve the prompt for once', c('git add -A').reason.includes('Approve this prompt to allow it once'));
+
+// /nine-lives why
+check('why prints the reason and presets', (() => {
+  const o = cp.spawnSync('node', [GUARD, 'config', 'why', 'force-push'], { encoding: 'utf8', env: { ...env, NINE_LIVES_PRESET: '', CLAUDE_PROJECT_DIR: R.feat } }).stdout;
+  return /overwrites other people/.test(o) && /strict: block\s+balanced: block\s+relaxed: ask/.test(o);
+})());
+check('why with an unknown rule lists the rules', /no rule called "nope"/.test(cp.spawnSync('node', [GUARD, 'config', 'why', 'nope'], { encoding: 'utf8', env }).stdout));
+
+// Fail-open on garbage input
+const bad = cp.spawnSync('node', [GUARD, 'bash'], { input: 'not json', encoding: 'utf8' });
+check('garbage input fails open', bad.status === 0 && bad.stdout === '');
+
+fs.rmSync(tmp, { recursive: true, force: true });
+console.log(`blocked cases: ${nBlock}, ask cases: ${nAsk}, allowed cases: ${nAllow}, read cases: ${READ_BLOCK.length + READ_ALLOW.length + 3}`);
+console.log(`${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

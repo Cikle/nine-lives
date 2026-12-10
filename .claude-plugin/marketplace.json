@@ -1,0 +1,12 @@
+{
+  "name": "nine-lives",
+  "owner": { "name": "cikle" },
+  "metadata": { "description": "Guard hooks and a workflow skill for Claude Code sessions that commit and push." },
+  "plugins": [
+    {
+      "name": "nine-lives",
+      "source": "./",
+      "description": "Safe defaults for Claude Code sessions that commit and push: a git/secrets workflow skill plus hooks that enforce it."
+    }
+  ]
+}

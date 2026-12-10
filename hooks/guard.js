@@ -1,0 +1,751 @@
+#!/usr/bin/env node
+// nine-lives guard: PreToolUse hook for Claude Code. No dependencies.
+// Usage: guard.js bash   (Bash tool)   |   guard.js read   (Read / Grep tools)
+//        guard.js config [why <rule>]   (what the /nine-lives command prints)
+// Reads the hook JSON from stdin. Prints a PreToolUse decision JSON (deny / ask) or a warning as context.
+// Fails open: if the input cannot be parsed or the guard crashes, it allows the call.
+// Config: see README. Rule ids, default modes per preset and reasons live in RULES below.
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const cp = require('child_process');
+
+const crypto = require('crypto');
+
+// ---------- rules and presets ----------
+// id: [why, strict, balanced, relaxed]
+const RULES = {
+  'force-push': ['It overwrites other people\'s commits on the remote, and the remote cannot undo it.', 'block', 'block', 'ask'],
+  'force-lease': ['--force-with-lease is safer than --force, but it still rewrites the remote branch.', 'ask', 'warn', 'warn'],
+  'push-main': ['Pushing straight to a protected branch skips review and CI.', 'block', 'ask', 'ask'],
+  'commit-main': ['Work committed on the main line is unreviewed.', 'block', 'warn', 'warn'],
+  'history-rewrite': ['Rewriting shared history breaks every clone of the repo.', 'block', 'block', 'ask'],
+  'reset-hard': ['It deletes uncommitted work for good.', 'block', 'block', 'ask'],
+  'clean': ['It deletes untracked files that git cannot bring back.', 'block', 'block', 'ask'],
+  'branch-delete': ['A forced branch delete can lose unmerged commits.', 'block', 'block', 'ask'],
+  'discard-changes': ['It overwrites uncommitted changes in the working tree.', 'block', 'block', 'ask'],
+  'no-verify': ['It skips the project\'s own checks (tests, lint, secret hooks).', 'block', 'warn', 'warn'],
+  'add-all': ['Blind adds commit .env files, build output and debug leftovers.', 'block', 'ask', 'warn'],
+  'rm-rf': ['A wrong path in a recursive delete can wipe a machine.', 'block', 'block', 'block'],
+  'secret-read': ['Printed secrets end up in the chat log and stay there.', 'block', 'block', 'block'],
+  'env-dump': ['Environment dumps print every secret the shell holds.', 'block', 'block', 'block'],
+  'secret-scan': ['A committed secret must be treated as leaked.', 'block', 'block', 'block'],
+  'config-alias': ['Aliases can hide a blocked command.', 'block', 'block', 'warn'],
+  'merge-gate': ['Merging is the last step and hard to undo; CI and review come first.', 'ask', 'ask', 'warn'],
+  'merge-admin': ['--admin merges past failing checks and missing reviews.', 'block', 'block', 'block'],
+  'repo-delete': ['Deleting a repository cannot be undone.', 'block', 'block', 'block'],
+  'repo-visibility': ['Changing visibility can publish private code.', 'ask', 'ask', 'ask'],
+};
+const PRESETS = ['strict', 'balanced', 'relaxed'];
+const MODES = ['off', 'warn', 'ask', 'block'];
+// A project file may lower these only as far as "ask"; user file and env may switch them off.
+const FLOOR = new Set(['secret-read', 'env-dump', 'secret-scan', 'rm-rf', 'repo-delete', 'merge-admin']);
+const KEYS = ['preset', 'rules', 'protectedBranches', 'allowCommands', 'secretFiles', 'ignorePaths', 'off'];
+const list = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
+
+// ---------- config ----------
+function globRe(g, cmd) { // glob -> regex source. cmd: "*" must not cross shell operators
+  let s = '';
+  for (let i = 0; i < g.length; i++) {
+    const c = g[i];
+    if (c === '*') {
+      if (g[i + 1] === '*') { i++; if (!cmd && g[i + 1] === '/') { i++; s += '(?:.*/)?'; } else s += '.*'; } else s += cmd ? '[^\\s;&|`$()]*' : '[^/]*';
+    } else if (c === '?') s += cmd ? '[^\\s;&|`$()]' : '[^/]';
+    else s += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return s;
+}
+function cmdMatcher(pat) { // "/regex/" or a glob; throws on a bad regex
+  const m = /^\/(.+)\/$/.exec(pat);
+  const re = new RegExp('^' + (m ? `(?:${m[1]})` : globRe(pat, true)) + '$');
+  return (s) => re.test(s);
+}
+function pathMatcher(pat) { // no "/" = file name anywhere; with "/" = from the project root
+  const p = pat.replace(/^\.\//, '');
+  const g = p.endsWith('/') ? p + '**' : p;
+  const re = new RegExp('^' + globRe(g, false) + '$');
+  return g.includes('/') ? (x) => re.test(x) : (x) => re.test(x.split('/').pop());
+}
+
+function readJson(file) { // -> null (no file) | { data } | { err }
+  let txt;
+  try { txt = fs.readFileSync(file, 'utf8'); } catch (e) { return null; }
+  try {
+    const d = JSON.parse(txt);
+    return d && typeof d === 'object' && !Array.isArray(d) ? { data: d } : { err: 'the top level must be a JSON object' };
+  } catch (e) { return { err: e.message }; }
+}
+
+function cleanLayer(data, label, warn) { // keeps the valid keys, warns about the rest
+  const out = {};
+  const bad = (m) => warn(`${label}: ${m}`);
+  Object.keys(data).forEach((k) => { if (!KEYS.includes(k)) bad(`unknown key "${k}" ignored (valid: ${KEYS.join(', ')})`); });
+  if (data.preset !== undefined) {
+    if (PRESETS.includes(data.preset)) out.preset = data.preset; else bad(`"preset" is ${JSON.stringify(data.preset)}, must be one of ${PRESETS.join(', ')}; ignored`);
+  }
+  if (data.rules !== undefined) {
+    if (!data.rules || typeof data.rules !== 'object' || Array.isArray(data.rules)) bad('"rules" must be an object; ignored');
+    else {
+      out.rules = {};
+      Object.entries(data.rules).forEach(([id, m]) => {
+        if (!RULES[id]) bad(`unknown rule "${id}" ignored (see /nine-lives)`);
+        else if (!MODES.includes(m)) bad(`rule "${id}" is ${JSON.stringify(m)}, must be one of ${MODES.join(', ')}; ignored`);
+        else out.rules[id] = m;
+      });
+    }
+  }
+  ['protectedBranches', 'secretFiles', 'ignorePaths', 'off'].forEach((k) => {
+    if (data[k] === undefined) return;
+    if (!Array.isArray(data[k]) || !data[k].every((x) => typeof x === 'string')) bad(`"${k}" must be a list of strings; ignored`);
+    else if (k === 'protectedBranches' && !data[k].length) bad('"protectedBranches" is empty; ignored');
+    else out[k] = data[k];
+  });
+  if (data.allowCommands !== undefined) { // a string, or {"pattern": "...", "note": "who/why/date"}
+    const okEntry = (x) => typeof x === 'string' || (x && typeof x === 'object' && !Array.isArray(x) && typeof x.pattern === 'string' && (x.note === undefined || typeof x.note === 'string'));
+    if (!Array.isArray(data.allowCommands) || !data.allowCommands.every(okEntry)) bad('"allowCommands" must be a list of strings or {"pattern": "...", "note": "..."} objects; ignored');
+    else out.allowCommands = data.allowCommands.map((x) => (typeof x === 'string' ? { pattern: x } : x));
+  }
+  return out;
+}
+
+function loadConfig(root) {
+  const warnings = [];
+  const warn = (m) => warnings.push(m);
+  const files = [ // low to high priority
+    { src: 'user', project: false, file: path.join(os.homedir(), '.claude', 'nine-lives.json'), name: '~/.claude/nine-lives.json' },
+    { src: 'legacy', project: true, file: path.join(root, '.nine-lives.json'), name: '.nine-lives.json' },
+    { src: 'project', project: true, file: path.join(root, '.claude', 'nine-lives.json'), name: '.claude/nine-lives.json' },
+  ];
+  const layers = [];
+  files.forEach((f) => {
+    const r = readJson(f.file);
+    if (!r) return;
+    if (r.err) { warn(`nine-lives: ignoring ${f.name}: ${r.err}. Defaults are used for that file. Fix or delete it.`); return; }
+    layers.push({ ...f, data: cleanLayer(r.data, `nine-lives: ${f.name}`, warn) });
+  });
+  const e = process.env;
+  const envData = {};
+  if (e.NINE_LIVES_PRESET) { if (PRESETS.includes(e.NINE_LIVES_PRESET)) envData.preset = e.NINE_LIVES_PRESET; else warn('nine-lives: NINE_LIVES_PRESET must be strict, balanced or relaxed; ignored'); }
+  if (e.NINE_LIVES_OFF) envData.off = list(e.NINE_LIVES_OFF);
+  if (e.NINE_LIVES_PROTECTED) envData.protectedBranches = list(e.NINE_LIVES_PROTECTED);
+  layers.push({ src: 'env', project: false, data: envData, name: 'environment' });
+
+  const cfg = { preset: { v: 'balanced', src: 'default' }, protectedBranches: { v: ['main', 'master'], src: 'default' },
+    rules: {}, allowCommands: [], secretFiles: [], ignorePaths: [], warnings };
+  layers.forEach((l) => { if (l.data.preset) cfg.preset = { v: l.data.preset, src: l.src }; });
+  const pi = 1 + PRESETS.indexOf(cfg.preset.v);
+  Object.keys(RULES).forEach((id) => { cfg.rules[id] = { level: RULES[id][pi], src: `preset ${cfg.preset.v}${cfg.preset.src === 'default' ? ' (default)' : ''}` }; });
+  const clamped = new Set();
+  const setRule = (l, id, m) => {
+    if (l.project && FLOOR.has(id) && MODES.indexOf(m) < MODES.indexOf('ask')) { clamped.add(id); m = 'ask'; }
+    cfg.rules[id] = { level: m, src: l.src };
+  };
+  layers.forEach((l) => {
+    Object.entries(l.data.rules || {}).forEach(([id, m]) => setRule(l, id, m));
+    (l.data.off || []).forEach((id) => {
+      if (id === 'all') Object.keys(RULES).forEach((r) => setRule(l, r, 'off'));
+      else if (RULES[id]) setRule(l, id, 'off');
+    });
+    if (l.data.protectedBranches) cfg.protectedBranches = { v: l.data.protectedBranches, src: l.src };
+    (l.data.allowCommands || []).forEach((e) => {
+      try { cfg.allowCommands.push({ pat: e.pattern, note: e.note || '', src: l.src, project: l.project, test: cmdMatcher(e.pattern) }); } catch (x) { warn(`nine-lives: ${l.name}: allowCommands entry ${JSON.stringify(e.pattern)} is not a valid regex; ignored`); }
+    });
+    (l.data.secretFiles || []).forEach((p) => cfg.secretFiles.push({ pat: p, src: l.src, test: pathMatcher(p) }));
+    (l.data.ignorePaths || []).forEach((p) => cfg.ignorePaths.push({ pat: p, src: l.src, project: l.project, test: pathMatcher(p) }));
+  });
+  if (clamped.size) warn(`nine-lives: a project file cannot switch off ${[...clamped].join(', ')}; they stay on "ask". Put it in ~/.claude/nine-lives.json if you really want that.`);
+  return cfg;
+}
+
+let extraSecret = []; // set per run from secretFiles
+let ignoreScan = []; // set per run from ignorePaths
+let rootDir = '';
+// path relative to the project root, with ./ and .. collapsed, so patterns match however the path was written
+function relp(p) {
+  let x = path.posix.normalize(String(p).replace(/\\/g, '/'));
+  if (path.isAbsolute(x) && rootDir && x.startsWith(rootDir + '/')) x = x.slice(rootDir.length + 1);
+  return x.replace(/^\.\//, '');
+}
+
+// ---------- helpers ----------
+function git(dir, args) {
+  try {
+    return cp.execFileSync('git', ['-C', dir, ...args], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024,
+    });
+  } catch (e) { return null; }
+}
+
+function real(p) { // realpath of the longest existing prefix
+  let rest = '';
+  let cur = p;
+  while (!fs.existsSync(cur) && cur !== path.dirname(cur)) {
+    rest = path.join(path.basename(cur), rest);
+    cur = path.dirname(cur);
+  }
+  try { cur = fs.realpathSync(cur); } catch (e) { /* keep */ }
+  return path.join(cur, rest);
+}
+
+const SECRET_EXAMPLE = /\.(example|sample|template|dist|defaults?)$/i;
+function isSecretPath(p) {
+  p = String(p).replace(/^[<>@]+/, '').replace(/^--?[\w-]+=/, '').replace(/\\/g, '/');
+  if (!p || p === '-') return false;
+  if (extraSecret.some((x) => x.test(relp(p)))) return true;
+  const parts = p.split('/').filter(Boolean);
+  const base = parts[parts.length - 1] || '';
+  if ((/^\.env(\..+)?$/i.test(base) || /\.env$/i.test(base)) && !SECRET_EXAMPLE.test(base)) return true;
+  if (/\.tfstate(\.backup)?$/i.test(base)) return true;
+  if (parts.includes('.docker') && base === 'config.json') return true;
+  if (/\.(pem|key|p12|pfx|keystore|jks|ppk)$/i.test(base)) return true;
+  if (/^id_(rsa|dsa|ecdsa|ed25519)/.test(base) && !/\.pub$/.test(base)) return true;
+  if (/^(credentials?|service[-_]?account.*|client[-_]?secrets?.*|.*[-_]credentials?)\.json$/i.test(base)) return true;
+  if (['.netrc', '.pgpass', '.git-credentials', '.npmrc', '.pypirc', '.htpasswd'].includes(base)) return true;
+  if (parts.includes('.aws') && base === 'credentials') return true;
+  if (parts.includes('.ssh') && !/\.pub$/.test(base) && !['known_hosts', 'config'].includes(base)) return true;
+  if (parts.includes('secrets')) return true;
+  return false;
+}
+
+// ---------- shell parsing (good enough for guardrails, not a full shell) ----------
+function stripHeredocs(s) {
+  return s.replace(/<<-?\s*(['"]?)([A-Za-z_]\w*)\1[^\n]*\n[\s\S]*?\n[ \t]*\2(?=\n|$)/g,
+    (m) => m.slice(0, m.indexOf('\n')));
+}
+
+function split(src) { // -> { segs: string[][], subs: string[] }
+  const segs = []; const subs = [];
+  let words = []; let cur = ''; let has = false; let q = null; let i = 0;
+  let skip = false; // the next word is the target of an output redirect (> file): not part of the command
+  const endWord = () => { if (has) { if (skip) skip = false; else words.push(cur); } cur = ''; has = false; };
+  const endSeg = () => { endWord(); if (words.length) segs.push(words); words = []; skip = false; };
+  while (i < src.length) {
+    const c = src[i];
+    if (q === "'") { if (c === "'") q = null; else cur += c; has = true; i++; continue; }
+    if (c === '\\') {
+      if (src[i + 1] === '\n') { i += 2; continue; }
+      if (i + 1 < src.length) { cur += src[i + 1]; has = true; }
+      i += 2; continue;
+    }
+    if (c === '$' && src[i + 1] === '(') {
+      let d = 1; let j = i + 2;
+      while (j < src.length && d > 0) { if (src[j] === '(') d++; else if (src[j] === ')') d--; j++; }
+      subs.push(src.slice(i + 2, j - 1)); cur += '$SUB'; has = true; i = j; continue;
+    }
+    if (c === '`') {
+      const j = src.indexOf('`', i + 1); const e = j < 0 ? src.length : j;
+      subs.push(src.slice(i + 1, e)); cur += '$SUB'; has = true; i = e + 1; continue;
+    }
+    if (q === '"') { if (c === '"') q = null; else cur += c; has = true; i++; continue; }
+    if (c === "'") { q = "'"; has = true; i++; continue; }
+    if (c === '"') { q = '"'; has = true; i++; continue; }
+    if (';|&\n()'.includes(c)) { endSeg(); i++; continue; }
+    if (c === '<' || c === '>') { // redirect: drop the fd digits (2>&1), the &N target and an output file name
+      if (has && /^\d+$/.test(cur)) { cur = ''; has = false; } else endWord();
+      i++;
+      while (src[i] === '>' || src[i] === '<' || src[i] === '|') i++;
+      if (src[i] === '&') { i++; while (/[\d-]/.test(src[i] || '')) i++; } else if (c === '>') skip = true;
+      continue;
+    }
+    if (/\s/.test(c)) { endWord(); i++; continue; }
+    cur += c; has = true; i++;
+  }
+  endSeg();
+  return { segs, subs };
+}
+
+// ---------- the guard ----------
+const READERS = new Set(['cat', 'bat', 'batcat', 'less', 'more', 'head', 'tail', 'grep', 'egrep', 'fgrep',
+  'rg', 'ag', 'sed', 'awk', 'cut', 'sort', 'uniq', 'nl', 'tac', 'od', 'xxd', 'hexdump', 'strings',
+  'base64', 'source', '.', 'diff', 'cmp', 'vi', 'vim', 'nano', 'scp', 'curl']);
+const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
+const WRAPPERS = new Set(['{', '}', '!', 'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until',
+  'time', 'exec', 'command', 'builtin', 'nohup', 'sudo', 'doas', 'nice', 'xargs', 'env', 'stdbuf', 'setsid',
+  'timeout', 'ionice', 'chronic', 'watch']);
+const WRAPPER_OPT_WITH_VALUE = new Set(['-u', '-g', '-h', '-p', '-C', '-D', '-R', '-T', '-U', '-n', '-I', '-S']);
+const BROAD = ['.', './', ':/', '*'];
+
+function projectRoot(cwd) {
+  const project = process.env.CLAUDE_PROJECT_DIR || (git(cwd, ['rev-parse', '--show-toplevel']) || '').trim() || cwd;
+  return real(path.resolve(project));
+}
+
+function makeGuard(cwd) {
+  const hits = [];
+  const root = projectRoot(cwd);
+  const cfg = loadConfig(root);
+  const PROTECTED = cfg.protectedBranches.v;
+  extraSecret = cfg.secretFiles; ignoreScan = cfg.ignorePaths;
+  const branches = {}; // branch changes made earlier in the same command
+  let curSeg = null; // the command segment being judged, for allowCommands
+  rootDir = root;
+
+  // dflt: level for an id that is not in RULES (never happens today)
+  const hit = (id, dflt, why, fix) => {
+    const r = cfg.rules[id];
+    const level = r ? r.level : (dflt === 'ask' ? 'ask' : 'block');
+    if (level === 'off') return;
+    const allowed = cfg.allowCommands.some((a) => (!a.project || !FLOOR.has(id)) && curSeg !== null && a.test(curSeg));
+    if (allowed) return;
+    hits.push({ id, level, why, fix, seg: curSeg });
+  };
+  const branch = (dir) => {
+    if (branches[dir] !== undefined) return branches[dir];
+    const b = git(dir, ['symbolic-ref', '--short', '-q', 'HEAD']);
+    return b ? b.trim() : null;
+  };
+  const dirty = (dir) => {
+    const s = git(dir, ['status', '--porcelain', '--untracked-files=no']);
+    return !!(s && s.trim());
+  };
+
+  function scanStaged(dir, useHead) {
+    const found = [];
+    const range = useHead && git(dir, ['rev-parse', '--verify', '-q', 'HEAD']) !== null ? ['HEAD'] : ['--cached'];
+    const names = git(dir, ['diff', ...range, '--name-only', '--diff-filter=ACMR']) || '';
+    // a project file may skip the content scan for a path, but never the secret-type file name check
+    const ignored = (f) => ignoreScan.some((x) => x.test(relp(f)));
+    names.split('\n').filter(Boolean).forEach((f) => {
+      if (!ignoreScan.some((x) => !x.project && x.test(relp(f))) && isSecretPath(f)) found.push(`${f}  secret-type file (never commit these)`);
+    });
+    const diff = git(dir, ['diff', ...range, '-U0', '--no-color', '--no-ext-diff', '--diff-filter=ACMR']) || '';
+    const PATTERNS = [
+      ['AWS access key id', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g],
+      ['GitHub token', /\bgh[pousr]_[A-Za-z0-9]{30,}/g],
+      ['GitHub fine-grained token', /\bgithub_pat_[A-Za-z0-9_]{20,}/g],
+      ['Anthropic API key', /\bsk-ant-[A-Za-z0-9_-]{20,}/g],
+      ['OpenAI-style API key', /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}/g],
+      ['Slack token', /\bxox[abprs]-[A-Za-z0-9-]{10,}/g],
+      ['Stripe key', /\b[sr]k_(?:live|test)_[0-9A-Za-z]{16,}/g],
+      ['SendGrid key', /\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g],
+      ['npm token', /\bnpm_[A-Za-z0-9]{36}/g],
+      ['Hugging Face token', /\bhf_[A-Za-z0-9]{30,}/g],
+      ['JSON web token', /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g],
+      ['Slack webhook URL', /hooks\.slack\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]+/g],
+      ['Password in URL', /\b[a-z][a-z0-9+.-]*:\/\/[^\s:\/@'"]+:([^\s@\/'"]{6,})@/gi],
+      ['Google API key', /\bAIza[0-9A-Za-z_-]{35}/g],
+      ['Private key block', /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----/g],
+      ['Hard-coded secret assignment',
+        /(?:secret|token|passw(?:or)?d|pass|pwd|api[_-]?key|access[_-]?key|private[_-]?key|auth)[\w.-]*["']?\s*[:=]\s*["']?([A-Za-z0-9\/+=_.-]{16,})/gi],
+    ];
+    const PLACEHOLDER = /example|your|xxx|changeme|placeholder|dummy|fake|\*\*\*|\$\{|\{\{/i;
+    const mask = (v) => (v.length <= 8 ? '****' : `${v.slice(0, 2)}***(${v.length} chars)`);
+    let file = ''; let line = 0;
+    for (const l of diff.split('\n')) {
+      if (l.startsWith('+++ ')) { file = l.slice(4).replace(/^"?b\//, '').replace(/"$/, ''); continue; }
+      const h = /^@@ -\S+ \+(\d+)/.exec(l);
+      if (h) { line = Number(h[1]); continue; }
+      if (!l.startsWith('+') || ignored(file)) continue;
+      const text = l.slice(1);
+      const seen = new Set();
+      for (const [name, re] of PATTERNS) {
+        re.lastIndex = 0;
+        let m;
+        while ((m = re.exec(text))) {
+          const val = m[1] || m[0];
+          const loose = name === 'Hard-coded secret assignment' || name === 'Password in URL';
+          if (loose && PLACEHOLDER.test(val)) continue;
+          // plain names like process.env.TOKEN have no digit; real secrets almost always do
+          if (name === 'Hard-coded secret assignment' && !(/\d/.test(val) && /[A-Za-z]/.test(val))) continue;
+          if (seen.has(m.index)) continue;
+          seen.add(m.index);
+          found.push(`${file}:${line}  ${name}  ${name === 'Private key block' ? '(header)' : mask(val)}`);
+        }
+      }
+      line++;
+    }
+    return found;
+  }
+
+  function rmCmd(args, cwdNow) {
+    const dd = args.indexOf('--');
+    const opts = dd < 0 ? args : args.slice(0, dd);
+    if (!opts.some((a) => a === '--recursive' || /^-[a-zA-Z]*[rR][a-zA-Z]*$/.test(a))) return;
+    const targets = [...opts.filter((a) => !a.startsWith('-')), ...(dd < 0 ? [] : args.slice(dd + 1))];
+    const tmp = real(os.tmpdir());
+    for (const t of targets) {
+      let p = t;
+      if (p === '~' || p.startsWith('~/')) p = os.homedir() + p.slice(1);
+      p = p.replace(/^\$\{?HOME\}?/, os.homedir());
+      if (/[$`]/.test(p)) {
+        hit('rm-rf', 'deny', `rm -r on "${t}": the path uses a variable or substitution, so it cannot be checked.`,
+          'Use a literal path inside the project.');
+        continue;
+      }
+      const abs = real(path.resolve(cwdNow, p));
+      const inside = abs.startsWith(root + path.sep);
+      const isGit = abs === path.join(root, '.git') || abs.startsWith(path.join(root, '.git') + path.sep);
+      const inTmp = !root.startsWith(tmp + path.sep) && abs.startsWith(tmp + path.sep);
+      if (abs === root || isGit || !(inside || inTmp)) {
+        hit('rm-rf', 'deny', `recursive delete of "${t}" is outside the project folder (or is the project itself / .git).`,
+          'Delete only named paths inside the project, or ask the user to run it themselves.');
+      }
+    }
+  }
+
+  function gitCmd(args, ctx) {
+    let dir = ctx.cwd; let i = 0;
+    while (i < args.length && args[i].startsWith('-')) {
+      const a = args[i];
+      if (a === '-C') { dir = path.resolve(dir, args[i + 1] || '.'); i += 2; continue; }
+      if (a === '-c') {
+        if (/^alias\./i.test(args[i + 1] || '')) {
+          hit('config-alias', 'deny', 'defining a git alias on the command line can hide a blocked command.', 'Run the real git command instead.');
+        }
+        if (/^core\.hookspath/i.test(args[i + 1] || '')) {
+          hit('no-verify', 'deny', 'changing core.hooksPath switches off the project\'s git hooks, like --no-verify.', 'Leave hooks on and fix what they report.');
+        }
+        i += 2; continue;
+      }
+      if (/^--(git-dir|work-tree|namespace|exec-path|super-prefix)$/.test(a)) { i += 2; continue; }
+      i++;
+    }
+    const sub = args[i];
+    const rest = args.slice(i + 1);
+    const dd = rest.indexOf('--');
+    const opts = dd < 0 ? rest : rest.slice(0, dd);
+    const longs0 = new Set(opts.filter((a) => a.startsWith('--')).map((a) => a.split('=')[0]));
+    // git accepts unambiguous prefixes (--har = --hard), so match by prefix (min 4 chars)
+    const longs = { has: (n) => [...longs0].some((o) => o.length >= 4 && n.startsWith(o)) };
+    const shorts = opts.filter((a) => /^-[A-Za-z]+$/.test(a)).join('');
+    const hasS = (c) => shorts.includes(c);
+    const pos = rest.filter((a) => !a.startsWith('-'));
+    const after = dd < 0 ? [] : rest.slice(dd + 1);
+    const cur = branch(dir);
+    const isProt = (b) => !!b && PROTECTED.includes(b);
+
+    switch (sub) {
+      case 'push': {
+        const refspecs = pos.slice(1);
+        const dst = (r) => {
+          let d = r.replace(/^\+/, '');
+          if (d.includes(':')) d = d.split(':').pop();
+          if (d === 'HEAD' || d === '') d = cur;
+          return d && d.replace(/^refs\/heads\//, '');
+        };
+        const dsts = refspecs.length ? refspecs.map(dst) : [cur];
+        const toProt = longs.has('--all') || longs.has('--mirror') || dsts.some(isProt) || dsts.some((d) => d && d.includes('*'));
+        const lease = [...longs0].some((l) => l.startsWith('--force-with')) || longs.has('--force-if-includes');
+        const force = longs.has('--force') || hasS('f') || longs.has('--mirror') || refspecs.some((r) => r.startsWith('+'));
+        if (force) hit('force-push', 'deny', 'force push can overwrite other people\'s commits and cannot be undone on the remote.',
+          'Push normally. If the remote moved, `git pull --rebase` on your branch first. For your own branch only, ask the user to approve `--force-with-lease`.');
+        else if (lease) hit('force-lease', 'ask', '--force-with-lease rewrites the remote branch (safer than --force, still destructive).',
+          'Only approve if this is your own feature branch and you meant to rewrite it.');
+        if (toProt) hit('push-main', 'deny', `pushing directly to a protected branch (${PROTECTED.join('/')}) skips review and CI.`,
+          'Push a feature branch (`git push -u origin <branch>`) and open a pull request.');
+        if (longs.has('--no-verify')) hit('no-verify', 'deny', '--no-verify skips the project\'s own checks.', 'Fix what the hook complains about, then push normally.');
+        break;
+      }
+      case 'commit': {
+        if (longs.has('--no-verify') || hasS('n')) hit('no-verify', 'deny', '--no-verify skips the project\'s commit hooks (tests, lint, secret checks).',
+          'Run the commit without it and fix what the hook reports.');
+        const hasHead = git(dir, ['rev-parse', '--verify', '-q', 'HEAD']) !== null;
+        if (isProt(cur) && hasHead) hit('commit-main', 'deny', `committing (or amending) directly on ${cur} puts unreviewed work on the main line.`,
+          'Create a branch first: `git switch -c <short-name>`, then commit there.');
+        const found = scanStaged(dir, longs.has('--all') || hasS('a'));
+        if (found.length) hit('secret-scan', 'deny', `the changes to be committed look like they contain secrets (values masked):\n  ${found.join('\n  ')}`,
+          'Remove the secret, read it from an environment variable instead, unstage with `git restore --staged <file>`, and rotate it if it was ever committed or shown anywhere.');
+        break;
+      }
+      case 'add': {
+        if (longs.has('--all') || hasS('A') || pos.some((p) => BROAD.includes(p))) hit('add-all', 'deny',
+          'adding everything blindly is how .env files, build output and debug leftovers get committed.', 'Add files by name: `git add path/to/file`. Check with `git status`.');
+        if (pos.some((p) => !ignoreScan.some((x) => !x.project && x.test(relp(p))) && isSecretPath(p))) hit('secret-scan', 'deny', 'that path looks like a secret file (.env, key, credentials).',
+          'Do not commit it. Add it to .gitignore.');
+        break;
+      }
+      case 'reset':
+        if (longs.has('--hard')) hit('reset-hard', 'deny', '`reset --hard` throws away uncommitted work for good.',
+          'Use `git stash` to set work aside, or `git restore <file>` for one file, or `git reset --soft` / `--mixed`.');
+        break;
+      case 'clean':
+        if ((longs.has('--force') || hasS('f')) && !(longs.has('--dry-run') || hasS('n'))) hit('clean', 'deny',
+          '`clean -f` deletes untracked files that git cannot bring back.', 'Preview with `git clean -n`, then delete the named files yourself.');
+        break;
+      case 'branch':
+        if (hasS('D') || ((hasS('d') || longs.has('--delete')) && (hasS('f') || longs.has('--force')))) hit('branch-delete', 'deny',
+          'forced branch delete can lose unmerged commits.', 'Use `git branch -d <name>`; git refuses if it is not merged.');
+        break;
+      case 'checkout':
+      case 'switch': {
+        const mk = (sub === 'switch' ? hasS('c') || hasS('C') : hasS('b') || hasS('B'));
+        const target = pos[0];
+        if (mk && target) branches[dir] = target;
+        else if (sub === 'switch' && target) branches[dir] = target;
+        else if (sub === 'checkout' && target && dd < 0 && pos.length === 1 && !BROAD.includes(target)) branches[dir] = target;
+        const paths = dd >= 0 ? after : (pos.length === 1 && BROAD.includes(pos[0]) ? pos : []);
+        const force = longs.has('--force') || longs.has('--discard-changes') || hasS('f');
+        if ((force || paths.some((p) => BROAD.includes(p))) && dirty(dir)) hit('discard-changes', 'deny',
+          'this would overwrite uncommitted changes in your working tree.', 'Commit or `git stash` your work first, or restore one named file.');
+        break;
+      }
+      case 'restore': {
+        if ((longs.has('--staged') || hasS('S')) && !(longs.has('--worktree') || hasS('W'))) break;
+        if ([...pos, ...after].some((p) => BROAD.includes(p)) && dirty(dir)) hit('discard-changes', 'deny',
+          '`restore .` overwrites all uncommitted changes.', 'Commit or `git stash` first, or restore one named file.');
+        break;
+      }
+      case 'rebase':
+        if (isProt(cur)) hit('history-rewrite', 'deny', `rebasing ${cur} rewrites shared history.`, 'Rebase your feature branch instead.');
+        break;
+      case 'filter-branch':
+      case 'filter-repo':
+        hit('history-rewrite', 'deny', 'rewriting history breaks everyone who cloned the repo.', 'Ask the user; do it on a fresh clone, never on the shared main.');
+        break;
+      case 'config':
+        if (pos.some((p) => /^alias\./i.test(p))) hit('config-alias', 'deny', 'git aliases can hide blocked commands.', 'Type the real command.');
+        if (pos.some((p) => /^core\.hookspath$/i.test(p))) hit('no-verify', 'deny', 'changing core.hooksPath switches off the project\'s git hooks, like --no-verify.', 'Leave hooks on and fix what they report.');
+        break;
+      case 'update-ref':
+        if (opts.some((a) => a === '-d')) hit('history-rewrite', 'deny', 'deleting a ref can destroy a branch.', 'Use `git branch -d` for your own merged branches.');
+        break;
+      case 'reflog':
+        if (pos[0] === 'expire' || pos[0] === 'delete') hit('history-rewrite', 'deny', 'expiring the reflog removes your safety net for recovering lost commits.', 'Leave the reflog alone.');
+        break;
+      case 'show': case 'diff': case 'log': case 'blame': case 'cat-file': case 'grep':
+        if ([...pos, ...after].some((p) => isSecretPath(p.split(':').pop()))) hit('secret-read', 'deny',
+          'this would print the contents of a secret file.', 'Do not display secrets. Ask the user, or check only whether the file exists.');
+        break;
+      default:
+    }
+  }
+
+  function ghCmd(args) {
+    const a = args.filter((x) => !x.startsWith('-'));
+    if (a[0] === 'pr' && a[1] === 'merge') {
+      if (args.includes('--admin')) hit('merge-admin', 'deny', '--admin merges past failing checks and missing reviews.', 'Wait for CI to pass and a review to finish.');
+      else hit('merge-gate', 'ask', 'merging is the last step: check CI is green and the diff was reviewed.', 'Run `gh pr checks <n>` first.');
+    }
+    if (a[0] === 'auth' && (a[1] === 'token' || (a[1] === 'status' && args.some((x) => x === '-t' || x === '--show-token')))) hit('secret-read', 'deny', 'this prints a GitHub token.', 'Do not display it; gh uses it for you.');
+    if (a[0] === 'repo' && a[1] === 'delete') hit('repo-delete', 'deny', 'deleting a repository cannot be undone.', 'Ask the user to do it in the web UI.');
+    if (a[0] === 'repo' && a[1] === 'edit' && args.some((x) => x.startsWith('--visibility'))) hit('repo-visibility', 'ask', 'changing repo visibility can publish private code.', 'Confirm with the user.');
+  }
+
+  function analyzeSeg(words, ctx, depth) {
+    const prev = curSeg;
+    curSeg = words.join(' ');
+    try { analyzeSeg0(words, ctx, depth); } finally { curSeg = prev; }
+  }
+
+  function analyzeSeg0(words, ctx, depth) {
+    let w = words.slice();
+    for (;;) {
+      while (w.length && /^[A-Za-z_]\w*=/.test(w[0])) w.shift();
+      if (!w.length) return;
+      const b = path.basename(w[0]);
+      if (b === 'env' && w.length === 1) {
+        hit('env-dump', 'deny', '`env` prints every environment variable, including secrets.', 'Print only the one non-secret variable you need.');
+        return;
+      }
+      if (!WRAPPERS.has(b)) break;
+      w.shift();
+      while (w.length && w[0].startsWith('-')) { const o = w.shift(); if (WRAPPER_OPT_WITH_VALUE.has(o) && b !== 'xargs' && w.length) w.shift(); }
+      if (b === 'timeout' && w.length) w.shift(); // the duration
+    }
+    const cmd = path.basename(w[0]);
+    const args = w.slice(1);
+    if (SHELLS.has(cmd)) {
+      const k = args.findIndex((a) => /^-[a-z]*c[a-z]*$/.test(a));
+      if (k >= 0 && args[k + 1] !== undefined) analyzeString(args[k + 1], ctx, depth + 1);
+      return;
+    }
+    if (cmd === 'eval') { analyzeString(args.join(' '), ctx, depth + 1); return; }
+    if (cmd === 'git') { gitCmd(args, ctx); return; }
+    if (cmd === 'gh') { ghCmd(args); return; }
+    if (cmd === 'rm') { rmCmd(args, ctx.cwd); return; }
+    if (cmd === 'printenv' && (args.length === 0 || args.some((a) => /KEY|TOKEN|SECRET|PASS|CRED/i.test(a)))) {
+      hit('env-dump', 'deny', 'this prints environment variables that may hold secrets.', 'Print only a non-secret variable.');
+      return;
+    }
+    if ((cmd === 'echo' || cmd === 'printf') && args.some((a) => /\$\{?[A-Z_]*(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)/.test(a))) {
+      hit('env-dump', 'deny', 'echoing a secret variable puts it in the chat log.', 'Check that it is set with `[ -n "$VAR" ] && echo set`.');
+      return;
+    }
+    if (READERS.has(cmd)) {
+      let cand = args;
+      // the first plain argument of a search tool is the pattern, not a file (unless -e/-f gave the pattern)
+      if (/^(grep|egrep|fgrep|rg|ag)$/.test(cmd) && !args.some((a) => /^-[a-zA-Z]*[ef]$/.test(a) || /^--(regexp|file)/.test(a))) {
+        const i = args.findIndex((a) => !a.startsWith('-'));
+        if (i >= 0) cand = args.filter((_, j) => j !== i);
+      }
+      const bad = cand.find((a) => !/^--(exclude|ignore|include)/.test(a) && isSecretPath(a));
+      if (bad) hit('secret-read', 'deny', `"${bad}" is a secret file; showing it puts the secret in the chat log.`,
+        'Do not display it. Check only that it exists (`ls -l`), or ask the user.');
+    }
+  }
+
+  function analyzeString(src, ctx, depth) {
+    if (depth > 5) return;
+    const { segs, subs } = split(stripHeredocs(src));
+    segs.forEach((s) => analyzeSeg(s, ctx, depth));
+    subs.forEach((s) => analyzeString(s, ctx, depth + 1));
+  }
+
+  // Config edits: always "ask", whatever the config says. Not a rule, so no mode, off switch or allowCommands touches it.
+  const askConfig = (what) => hits.push({ id: 'config-edit', level: 'ask', seg: null,
+    why: `${what} changes the nine-lives guard config. Approve only if the user asked for exactly this change in chat.`,
+    fix: 'Read the change in this prompt. If you did not ask for it, deny it.' });
+  const CFG_NAMES = ['nine-lives.json', '.nine-lives.json'];
+  const READONLY = new Set(['cat', 'ls', 'head', 'tail', 'wc', 'stat', 'file', 'less', 'more', 'grep', 'egrep', 'fgrep', 'rg', 'diff', 'jq', 'test', '[']);
+  function checkConfigFile(p) { // Edit / Write tools
+    if (typeof p !== 'string' || !p) return;
+    const abs = path.resolve(cwd, p);
+    let link = '';
+    try { link = fs.readlinkSync(abs); } catch (e) { /* not a symlink */ } // also catches a dangling link
+    if ([abs, real(abs), link].some((x) => CFG_NAMES.includes(path.basename(x).toLowerCase()))) askConfig(`Editing ${p}`);
+  }
+  function checkConfigCommand(src) { // Bash: text and glob heuristics, then read-only commands are let through
+    const norm = src.replace(/['"\\]/g, '');
+    const { segs, subs } = split(stripHeredocs(src));
+    const toks = norm.split(/[\s;|&<>()]+/).filter(Boolean); // raw words, redirect targets included
+    const globHit = toks.some((w) => /[*?[]/.test(w) && (() => {
+      try { const re = new RegExp('^' + globRe(w.split('/').pop(), false) + '$', 'i'); return CFG_NAMES.some((n) => re.test(n)); } catch (e) { return false; }
+    })());
+    const dirHit = toks.some((w) => path.basename(w) === '.claude');
+    // "lives" + "json" in any order also catches names built from pieces (${a}e-lives.json, nin{e}-lives.json, $(echo ne)-lives.json)
+    const named = (/lives/i.test(norm) && /json/i.test(norm)) || globHit || dirHit || (norm.includes('.claude') && /[$`{]/.test(norm));
+    const forget = /guard\.js\W+config\W+forget/.test(norm);
+    if (!named && !forget) return;
+    const first = (s) => { const w = s.slice(); while (w.length && /^[A-Za-z_]\w*=/.test(w[0])) w.shift(); return w.length ? path.basename(w[0]) : ''; };
+    const GITREAD = ['diff', 'log', 'show', 'status', 'blame'];
+    const roSeg = (s) => READONLY.has(first(s)) || (first(s) === 'git' && s.some((w) => GITREAD.includes(w)) && !s.some((w) => w.startsWith('--output')));
+    const noOut = src.replace(/\d*>&\d+|\d*>\s*\/dev\/null/g, ''); // 2>&1 and >/dev/null write nothing
+    const readOnly = !forget && !noOut.includes('>') && !subs.length && segs.every(roSeg);
+    if (!readOnly) askConfig('This command');
+  }
+
+  return { hits, hit, analyzeString, isSecretPath, cfg, checkConfigFile, checkConfigCommand };
+}
+
+// ---------- output ----------
+const FILE_HINT = '.claude/nine-lives.json';
+const USER_HINT = '~/.claude/nine-lives.json';
+function offLine(h) { // the last line of every block/ask message: how to switch it off or allow it
+  const floor = FLOOR.has(h.id);
+  const sec = ['secret-read', 'env-dump', 'secret-scan'].includes(h.id);
+  const parts = [`{"rules":{"${h.id}":"off"}} in ${floor ? USER_HINT : FILE_HINT}`];
+  if (h.id === 'secret-scan') parts.push('or {"ignorePaths":["tests/fixtures/**"]} for test files');
+  else if (!sec && h.seg) parts.push(`or {"allowCommands":[${JSON.stringify(h.seg)}]} to allow just this command`);
+  return `To change this: ${parts.join(', ')}.`;
+}
+
+function emit(hits, warnings) {
+  const lvl = (l) => hits.filter((h) => h.level === l);
+  const blocks = lvl('block'); const asks = lvl('ask'); const warns = lvl('warn');
+  const pre = warnings.length ? warnings.join('\n') + '\n\n' : '';
+  const out = (o) => process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...o } }));
+  const next = (h) => (h.level === 'block'
+    ? 'Next: tell the user in one sentence why this is risky, then ask: "Allow this once, always for this project, or keep blocking?" Change no config without their yes in chat (see the nine-lives skill, "When the user says it\'s fine").'
+    : 'Approve this prompt to allow it once. To remember it, say "always allow this for this project" in chat.');
+  const msg = (h) => (h.id === 'config-edit' ? `nine-lives [config-edit]: ${h.why}\n${h.fix}\nThis check cannot be switched off.`
+    : `nine-lives [${h.id}]: ${h.why}\nInstead: ${h.fix}\n${next(h)}\n${offLine(h)}`);
+  if (blocks.length) return out({ permissionDecision: 'deny', permissionDecisionReason: pre + blocks.map(msg).join('\n\n') });
+  if (asks.length) return out({ permissionDecision: 'ask', permissionDecisionReason: pre + asks.map(msg).join('\n\n') });
+  // warn: no permissionDecision, so the normal permission flow is untouched; Claude gets the note as context
+  const ctx = pre + warns.map((h) => `nine-lives [${h.id}] (warning, the command still runs): ${h.why} Safer: ${h.fix} Silence: {"rules":{"${h.id}":"off"}}`).join('\n');
+  if (ctx.trim()) return out({ additionalContext: ctx.trim() });
+}
+
+// config problems are shown at most once per 10 minutes per message, so they do not repeat on every tool call
+function freshWarnings(ws, root) {
+  if (!ws.length || process.env.NINE_LIVES_WARN_EVERY) return ws;
+  const f = path.join(os.tmpdir(), 'nine-lives-warn-' + crypto.createHash('sha1').update(root + ws.join('|')).digest('hex').slice(0, 16));
+  try { if (Date.now() - fs.statSync(f).mtimeMs < 600000) return []; } catch (e) { /* first time */ }
+  try { fs.writeFileSync(f, ''); } catch (e) { /* ignore */ }
+  return ws;
+}
+
+// ---------- /nine-lives ----------
+function showConfig(cfg, root) {
+  const L = [`nine-lives: active configuration for ${root}`, ''];
+  L.push(`preset: ${cfg.preset.v}   (from ${cfg.preset.src})`);
+  L.push(`protectedBranches: ${cfg.protectedBranches.v.join(', ')}   (from ${cfg.protectedBranches.src})`);
+  const lst = (n, a) => L.push(`${n}: ${a.length ? a.map((x) => `${x.pat} [${x.src}]`).join(', ') : '(none)'}`);
+  lst('secretFiles', cfg.secretFiles); lst('ignorePaths', cfg.ignorePaths);
+  L.push('', 'Remembered allowances (allowCommands):');
+  if (!cfg.allowCommands.length) L.push('  (none)');
+  cfg.allowCommands.forEach((x) => L.push(`  ${x.pat}  [${x.src}]${x.note ? `  note: ${x.note}` : ''}`));
+  const changed = Object.keys(RULES).filter((id) => !cfg.rules[id].src.startsWith('preset'));
+  if (changed.length) L.push('Rules changed from the preset: ' + changed.map((id) => `${id}=${cfg.rules[id].level} [${cfg.rules[id].src}]`).join(', '));
+  L.push('Forget one: /nine-lives forget <rule or exact pattern>  (add --user for the user file).');
+  L.push('', 'rule              mode    source');
+  Object.keys(RULES).forEach((id) => L.push(`${id.padEnd(17)} ${cfg.rules[id].level.padEnd(7)} ${cfg.rules[id].src}`));
+  L.push('', 'Files, low to high priority: ~/.claude/nine-lives.json, .nine-lives.json (old), .claude/nine-lives.json, environment (NINE_LIVES_PRESET, NINE_LIVES_OFF, NINE_LIVES_PROTECTED).',
+    'Modes: off | warn | ask | block. Example: {"rules":{"force-push":"off"}}. Why a rule exists: /nine-lives why <rule>.');
+  cfg.warnings.forEach((w) => L.push('', w));
+  return L.join('\n');
+}
+
+// /nine-lives forget <rule|pattern> [--user]: back to the default for that entry. Project files, or the user file with --user.
+function forget(root, what, user) {
+  if (!what) return 'nine-lives: forget what? Give a rule id (see /nine-lives) or the exact allowCommands pattern. Add --user for ~/.claude/nine-lives.json.';
+  const files = user ? [path.join(os.homedir(), '.claude', 'nine-lives.json')]
+    : [path.join(root, '.claude', 'nine-lives.json'), path.join(root, '.nine-lives.json')];
+  const done = [];
+  for (const f of files) {
+    const r = readJson(f);
+    if (!r) continue;
+    if (r.err) return `nine-lives: ${f} is not valid JSON (${r.err}); not touched. Fix it by hand first.`;
+    const d = r.data; let hit = false;
+    if (RULES[what]) {
+      if (d.rules && what in d.rules) { delete d.rules[what]; hit = true; }
+      if (Array.isArray(d.off) && d.off.includes(what)) { d.off = d.off.filter((x) => x !== what); hit = true; }
+    } else if (Array.isArray(d.allowCommands)) {
+      const keep = d.allowCommands.filter((e) => (typeof e === 'string' ? e : e && e.pattern) !== what);
+      if (keep.length !== d.allowCommands.length) { d.allowCommands = keep; hit = true; }
+    }
+    if (hit) { fs.writeFileSync(f, JSON.stringify(d, null, 2) + '\n'); done.push(f); }
+  }
+  if (!done.length) return `nine-lives: nothing to forget for ${JSON.stringify(what)} in ${user ? 'the user file' : 'the project files'}. Check /nine-lives (add --user for the user file).`;
+  const def = RULES[what] ? ` The rule is back to its preset default (see /nine-lives why ${what}).` : '';
+  return `nine-lives: forgot ${JSON.stringify(what)} in ${done.join(', ')}.${def} To undo: add it again.`;
+}
+
+function showWhy(cfg, id) {
+  if (!RULES[id]) return `nine-lives: no rule called "${id}". Rules: ${Object.keys(RULES).join(', ')}`;
+  const r = RULES[id];
+  return [`${id}: ${r[0]}`, `strict: ${r[1]}   balanced: ${r[2]}   relaxed: ${r[3]}`,
+    `active here: ${cfg.rules[id].level} (from ${cfg.rules[id].src})`,
+    `Change it: {"rules":{"${id}":"warn"}} in ${FILE_HINT}${FLOOR.has(id) ? ` (a project file can lower this rule only to "ask"; "off" goes in ${USER_HINT})` : ''}`].join('\n');
+}
+
+function main() {
+  const mode = process.argv[2];
+  if (mode === 'config') { // the /nine-lives command: config | config why <rule>
+    const cwd = process.env.CLAUDE_PROJECT_DIR || process.cwd();
+    const root = projectRoot(cwd);
+    const cfg = loadConfig(root);
+    const id = String(process.argv[4] || '').replace(/[^\w-]/g, '');
+    if (process.argv[3] === 'forget') {
+      const args = process.argv.slice(4);
+      const user = args.includes('--user');
+      process.stdout.write(forget(root, args.filter((a) => a !== '--user').join(' ').trim(), user) + '\n');
+      return;
+    }
+    process.stdout.write((process.argv[3] === 'why' && id ? showWhy(cfg, id) : showConfig(cfg, root)) + '\n');
+    return;
+  }
+  let input;
+  try { input = JSON.parse(fs.readFileSync(0, 'utf8')); } catch (e) { return; }
+  const ti = input.tool_input || {};
+  const cwd = input.cwd || process.cwd();
+  const g = makeGuard(cwd);
+  if (mode === 'read') {
+    [ti.file_path, ti.path, ti.glob].filter((x) => typeof x === 'string').forEach((p, i, arr) => {
+      const isGlob = p === ti.glob;
+      if (g.isSecretPath(p) || (isGlob && /\.env|[.{,](env|pem|key|p12)\b|id_rsa|credentials/i.test(p))) g.hit('secret-read', 'deny', `"${p}" is a secret file; reading it puts the secret in the chat log.`,
+        'Do not read it. Ask the user which variable you need, or read the .env.example file.');
+    });
+  } else if (mode === 'edit') {
+    [ti.file_path, ti.notebook_path, ti.path, ...(Array.isArray(ti.edits) ? ti.edits.map((e) => e && e.file_path) : [])].forEach((p) => g.checkConfigFile(p));
+  } else if (typeof ti.command === 'string') {
+    g.analyzeString(ti.command, { cwd }, 0);
+    g.checkConfigCommand(ti.command);
+  }
+  emit(g.hits, freshWarnings(g.cfg.warnings, projectRoot(cwd)));
+}
+
+if (require.main === module) {
+  try { main(); } catch (e) { process.stderr.write(`nine-lives: internal error, call allowed: ${e.message}\n`); }
+}
