@@ -245,7 +245,8 @@ const FAM_BLOCK = [
   ['rm-rf', 'rsync -a --delete-after src/ pi:/data/'],
   ['infra-delete', 'kubectl -n prod delete pod web-1'], ['infra-delete', 'helm -n prod uninstall api'],
   ['infra-delete', 'aws --profile prod s3 rm s3://b/ --recursive'], ['infra-delete', 'docker -H ssh://x rm -f web'],
-  ['obfuscated', 'rm${IFS}-rf${IFS}/'], ['obfuscated', 'cat$IFS/etc/hosts'], ['obfuscated', 'echo cm0gLXJmIC8= | base64 -d | sh'], ['obfuscated', 'xxd -r -p x.hex | sudo bash'],
+  ['obfuscated', 'rm${IFS}-rf${IFS}/'], ['obfuscated', 'cat$IFS/etc/hosts'], ['obfuscated', 'cat$IFS$9/etc/passwd'], ['obfuscated', "rm$IFS'-rf'$IFS/"], ['obfuscated', 'rm${IFS%??}-rf${IFS%??}/'],
+  ['infra-delete', 'docker buildx prune -af'], ['infra-delete', 'docker container rm -f web'], ['data-delete', 'npm exec prisma migrate reset'], ['obfuscated', 'echo cm0gLXJmIC8= | base64 -d | sh'], ['obfuscated', 'xxd -r -p x.hex | sudo bash'],
   ['discard-changes', 'git stash drop'], ['discard-changes', 'git stash clear'], ['discard-changes', `git worktree remove --force ${WT.dirty}`],
   ['history-rewrite', 'bfg --delete-files id_rsa'], ['history-rewrite', 'java -jar bfg-1.14.0.jar --strip-blobs-bigger-than 1M'],
 ];
@@ -259,7 +260,7 @@ const FAM_ALLOW = ['dd if=in.img of=out.img', 'dd if=/dev/zero of=/dev/null coun
   'find . -name "*.pyc" -delete', 'find build -type f -exec rm {} +', 'find ~ -name "*.log"', 'rsync -a --delete src/ ./mirror/', 'rsync -a src/ ~/backup/',
   'unlink ./stale.lock', 'rm tmp.txt', 'git stash pop', 'git stash list', `git worktree remove --force ${WT.clean}`, 'git worktree remove ../gone',
   'echo "$IFS_NOTE"', 'git commit -m "guard: catch $IFS tricks"', 'OLDIFS=$IFS; IFS=,', 'rg "prisma migrate reset" docs/', 'echo "run rails db:drop later"',
-  'docker run --rm alpine echo prune', 'dd if=x of=/dev/shm/y','base64 -d key.b64 > out.bin', 'git commit -m "docs: never run docker system prune or DROP TABLE"'];
+  'docker run --rm alpine echo prune', 'helm install un ./chart', 'git commit -m "x: rm$IFS trick"','dd if=x of=/dev/shm/y','base64 -d key.b64 > out.bin', 'git commit -m "docs: never run docker system prune or DROP TABLE"'];
 FAM_ALLOW.forEach((cmd) => { const r = bash(cmd); check(`family allow ${cmd}`, r.d === 'allow', `${r.d} ${r.reason.slice(0, 100)}`); });
 const famPresets = () => {
 check('balanced: docker rm -f asks', c('docker rm -f bot').d === 'ask');

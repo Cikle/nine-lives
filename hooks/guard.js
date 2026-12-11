@@ -436,22 +436,23 @@ function makeGuard(cwd) {
       return;
     }
     if ((SQL_CLIENT.test(cmd) && SQL_WIPE.test(args.join(' '))) || cmd === 'dropdb' || (cmd === 'redis-cli' && pos.some((a) => /^flush(all|db)$/i.test(a)))
-      || (/^(prisma|supabase|rails|rake|npx|pnpx|bunx|pnpm|yarn|bun|bundle)$/.test(cmd) && /\bprisma\s+migrate\s+reset\b|\bsupabase\s+db\s+reset\b|\b(rails|rake)\s+db:(drop|reset)\b/.test(seg))) {
+      || (/^(prisma|supabase|rails|rake|npx|pnpx|bunx|npm|pnpm|yarn|bun|bundle)$/.test(cmd) && /\bprisma\s+migrate\s+reset\b|\bsupabase\s+db\s+reset\b|\b(rails|rake)\s+db:(drop|reset)\b/.test(seg))) {
       hit('data-delete', 'ask', `\`${cmd}\` drops or empties a database.`, 'Use a test database, or take a backup and ask the user first.');
       return;
     }
     // pos keeps the values of global options (kubectl -n prod delete), so verbs are found by name, not by place
     const next = (w) => pos[pos.indexOf(w) + 1] || '';
     const docker = cmd === 'docker' || cmd === 'podman';
-    const dv = docker ? pos.find((a) => /^(rm|compose|system|volume|image|container|builder|network|run|exec|create|build|ps|logs|start|stop|restart|pull|push)$/.test(a)) : '';
+    const dv = docker ? pos.find((a) => /^(rm|compose|system|volume|image|container|builder|buildx|network|run|exec|create|build|ps|logs|start|stop|restart|pull|push)$/.test(a)) : '';
+    const hv = cmd === 'helm' ? pos.find((a) => /^(install|upgrade|uninstall|delete|del|un|list|ls|status|template|repo|get|history|rollback|pull|push|lint|package|show|search|dependency|plugin|env|version|create|test|registry|verify)$/.test(a)) : '';
     const compose = cmd === 'docker-compose' || dv === 'compose';
     const s3 = pos.indexOf('s3') >= 0 ? next('s3') : '';
     if (!dry && ((/^(terraform|tofu)$/.test(cmd) && (pos.includes('destroy') || (pos.includes('apply') && args.includes('-destroy'))))
       || (cmd === 'aws' && (pos.some((a) => /^(delete|terminate|remove)-/.test(a)) || s3 === 'rb' || (s3 === 'rm' && args.includes('--recursive'))))
       || ((cmd === 'gcloud' || cmd === 'az') && pos.includes('delete'))
-      || (cmd === 'kubectl' && pos.includes('delete')) || (cmd === 'helm' && pos.some((a) => /^(uninstall|delete|del|un)$/.test(a)))
-      || (dv === 'rm' && args.some((a) => a === '--force' || /^-[a-zA-Z]*f/.test(a)))
-      || (/^(system|volume|image|container|builder|network)$/.test(dv || '') && (next(dv) === 'prune' || (dv === 'volume' && /^(rm|remove)$/.test(next(dv)))))
+      || (cmd === 'kubectl' && pos.includes('delete')) || /^(uninstall|delete|del|un)$/.test(hv || '')
+      || ((dv === 'rm' || (dv === 'container' && /^(rm|remove)$/.test(next(dv)))) && args.some((a) => a === '--force' || /^-[a-zA-Z]*f/.test(a)))
+      || (/^(system|volume|image|container|builder|buildx|network)$/.test(dv || '') && (next(dv) === 'prune' || (dv === 'volume' && /^(rm|remove)$/.test(next(dv)))))
       || (compose && pos.includes('down') && args.some((a) => a === '--volumes' || /^-[a-zA-Z]*v/.test(a))))) {
       hit('infra-delete', 'ask', `\`${seg.slice(0, 60)}\` deletes infrastructure, containers or volumes.`, 'Check what it removes first (a dry run, `docker ps`), and get the user\'s go for anything live.');
       return;
@@ -472,8 +473,10 @@ function makeGuard(cwd) {
   }
   // the guard reads the command as text; $IFS or a decoded string piped to a shell runs something it never saw
   function checkObfuscated(src) {
-    // $IFS glued between words (rm${IFS}-rf) splits a word; OLDIFS=$IFS or a message that names $IFS does not
-    if (!/[\w/.-]\$(IFS\b|\{IFS\})[\w/.~-]/.test(src) && !/\b(base64\s+(-[a-zA-Z]*[dD]|--decode)|xxd\s+-[a-zA-Z]*r|openssl\s+(enc\s+)?-?base64\s+-d)[^;&\n]*\|\s*(sudo\s+)?(env\s+)?(ba|z|da|k)?sh\b/.test(src)) return;
+    // any $IFS / ${IFS...} counts, except a saved copy (OLDIFS=$IFS) and a commit / PR message that names it
+    const bare = src.replace(/(?:^|\s)(?:-[a-zA-Z]*m|--message|--title|--body)[=\s]+("(?:[^"\\]|\\.)*"|'[^']*')/g, ' ')
+      .replace(/(?:^|[\s;&|(])[A-Za-z_]\w*=\$\{?IFS\}?(?=$|[\s;&|)])/g, ' ');
+    if (!/\$\{?IFS\b/.test(bare) && !/\b(base64\s+(-[a-zA-Z]*[dD]|--decode)|xxd\s+-[a-zA-Z]*r|openssl\s+(enc\s+)?-?base64\s+-d)[^;&\n]*\|\s*(sudo\s+)?(env\s+)?(ba|z|da|k)?sh\b/.test(src)) return;
     const prev = curSeg; curSeg = src.trim();
     try { hit('obfuscated', 'ask', 'the command hides what it runs ($IFS or a decoded string piped to a shell), so it cannot be checked.', 'Write the command out in plain text.'); } finally { curSeg = prev; }
   }
