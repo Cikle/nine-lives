@@ -573,7 +573,8 @@ check('config-edit: listing globs pass, writing through any glob asks', cc('find
 // third review (12 Dec): words that bash changes after the guard read them, and >&N followed by a path
 ["find . -maxdepth 0 $'-exec' cp /etc/hostname .nine-lives.json \\;", 'find . -maxdepth 0 {-exec,cp,/etc/hostname,.nine-lives.json,\\;}',
   'echo hi >&2/../.nine-lives.json', "git diff $'--output=.nine-lives.json'", 'find . -e?ec cp /tmp/x .nine-lives.json ;', 'find . ?exec cp /tmp/x .nine-lives.json ;',
-  'gh pr view 1 -R x/nine-lives --json a --web=true'].forEach((cmd) => check(`config-edit still asks: ${cmd}`, cc(cmd).d === 'ask', cc(cmd).d));
+  'gh pr view 1 -R x/nine-lives --json a --web=true', 'echo "<<A"\nfind . -maxdepth 0 -fprint .nine-lives.json\nA',
+  "echo '<<A'\nfind . -maxdepth 0 -exec cp /etc/hostname .nine-lives.json \\;\nA"].forEach((cmd) => check(`config-edit still asks: ${cmd}`, cc(cmd).d === 'ask', cc(cmd).d));
 check('config-edit: >&2 and 2>/dev/null still read-only', cc('cat .claude/nine-lives.json >&2').d === 'allow' && cc('ls .claude 2>/dev/null; find . -name "*.sh" 2>&1').d === 'allow');
 // second review (12 Dec): a symlink made in the same command, with .claude hidden in a brace list
 ['ln -s ~/.{claude,zz}; echo x | tee ~/.zz/nine-lives.js?n', 'ln -s ./.{claude,zz}; tee ./.zz/nine-lives.js?n < /tmp/x'].forEach((cmd) => check(`config-edit still asks: ${cmd}`, cc(cmd).d === 'ask'));

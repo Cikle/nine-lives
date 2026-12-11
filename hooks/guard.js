@@ -853,7 +853,8 @@ function makeGuard(cwd) {
     // 2>&1 and >/dev/null write nothing; ">&2/x" is a file, so the fd number must end there
     const noOut = src.replace(/\d*>&\d+(?=$|[\s;|&)])|\d*>\s*\/dev\/null(?=$|[\s;|&)])/g, '');
     // $'..', $x and brace lists change words after the guard read them ($'-exec', {-exec,cp,..}): never read-only
-    const readOnly = !forget && /^[\t\n\x20-\x7e]*$/.test(src) && !/[${}]/.test(src) && !noOut.includes('>') && !subs.length && segs.every(roSeg);
+    // "<<" too: the heredoc stripper is not quote-aware, so echo "<<A" could hide the next line from it
+    const readOnly = !forget && /^[\t\n\x20-\x7e]*$/.test(src) && !/[${}]|<</.test(src) && !noOut.includes('>') && !subs.length && segs.every(roSeg);
     if (!readOnly) askConfig('This command');
   }
 
