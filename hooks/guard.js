@@ -874,8 +874,11 @@ function hiddenHtml(text, add) {
     // the element's text: up to its closing tag (or 2000 characters), child tags dropped
     const name = (/^<([a-z][a-z0-9-]*)/i.exec(tag) || [])[1] || '';
     let body = text.slice(end, end + 2000);
-    const close = body.toLowerCase().lastIndexOf('</' + name.toLowerCase()); // last: a same-name child must not cut it short
-    if (close >= 0) body = body.slice(0, close);
+    // cut at the matching close tag: same-name children count opens and closes (no match: the whole window)
+    const nest = new RegExp('<(/?)' + name + '\\b', 'gi');
+    let depth = 1; let t;
+    if (/^(area|base|br|col|embed|hr|img|input|link|meta|source|track|wbr)$/i.test(name)) body = ''; // void: no text inside
+    while (body && (t = nest.exec(body))) { depth += t[1] ? -1 : 1; if (!depth) { body = body.slice(0, t.index); break; } }
     body = body.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
     if (body.length >= 20 && AI_CUE.test(body) && add('hidden-html', body)) return;
   }
