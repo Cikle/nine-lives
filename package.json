@@ -1,0 +1,9 @@
+{
+  "name": "nine-lives",
+  "private": true,
+  "description": "Tests only; the plugin itself needs no npm install.",
+  "scripts": {
+    "test": "node tests/run.js",
+    "test:bench": "node tests/bench.js"
+  }
+}

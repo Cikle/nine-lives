@@ -88,10 +88,10 @@ The default column is the `balanced` preset. Ids are what you use in the config.
 | `reset-hard` | block | Deletes uncommitted work for good | `git reset --hard` |
 | `clean` | block | Deletes untracked files for good | `git clean -f`. A dry run (`-n`) is allowed |
 | `branch-delete` | block | Can lose unmerged commits | `git branch -D`, `-d -f` |
-| `discard-changes` | block | Overwrites uncommitted work | `checkout .`, `checkout -f`, `restore .`, only when the tree is dirty. `restore --staged` is allowed. Also `stash drop`, `stash clear`, and `worktree remove --force` on a worktree with uncommitted or untracked files |
+| `discard-changes` | block | Overwrites uncommitted work | `checkout .`, `checkout -f`, `restore .`, and `checkout [<commit>] [--] <file>` / `restore <file>`, only when those files have uncommitted changes (a clean file passes). `restore --staged` is allowed. Also `stash drop`, `stash clear`, and `worktree remove --force` on a worktree with uncommitted or untracked files |
 | `no-verify` | warn | Skips the project's own checks | `--no-verify` and `-n` on commit and push, and `core.hooksPath` changes |
 | `add-all` | ask | Blind adds commit `.env` files and build output | `git add -A`, `--all`, `.`, `*` |
-| `rm-rf` | block | A wrong path can wipe a machine | `rm -r` outside the project, on the project root, on `.git`, or on a path built from a variable. The same for `find` with `-delete` or `-exec rm` (the project root is a fine start point there) and the destination of `rsync --delete`. The system temp directory is allowed unless your project lives in it |
+| `rm-rf` | block | A wrong path can wipe a machine | `rm -r` outside the project, on the project root, on `.git`, or on a path built from a variable. The same for `find` with `-delete` or `-exec rm` (the project root is a fine start point there) and the destination of `rsync --delete`. The temp directories (`$TMPDIR` and `/tmp`) are allowed unless your project lives in one, except a glob in the first folder below them (`/tmp/*`, `/tmp/tmux-*`, `/tmp/*/x`), which can hit other programs' files; Claude's own `/tmp/claude-*` is fine |
 | `delete-outside` | warn | Git cannot bring back a file outside the project | Plain `rm`, `unlink` and `shred` of a literal path outside the project and the temp directory. Asks in `strict` |
 | `disk-wipe` | block | Erases a whole disk | `dd of=/dev/sdX`, `mkfs*`, `wipefs -a`, `shred /dev/...` |
 | `data-delete` | ask | Drops or empties a database | `DROP TABLE/DATABASE/SCHEMA`, `TRUNCATE` and `DELETE FROM` without `WHERE` passed to a SQL client (`psql`, `mysql`, `sqlite3`, ...), `dropdb`, `prisma migrate reset`, `supabase db reset`, `rails db:drop`, `redis-cli FLUSHALL` |
@@ -124,7 +124,7 @@ The guard looks inside `bash -c '...'`, `eval`, `$(...)`, backticks, `;` `&&` `|
 
 `warn` does not touch the permission flow. If Claude Code would have asked you anyway, it still does.
 
-A `warn` note is shown once per session per rule, then that rule stays quiet until the next session (`ask` and `block` always show). Set `"warnOnce": false` or `NINE_LIVES_WARN_ONCE=0` to see it every time.
+A `warn` note is shown once per session per rule, then that rule stays quiet until the next session (`ask` and `block` always show). `outbound` speaks once per command and host, so a new host always gets a note. Set `"warnOnce": false` or `NINE_LIVES_WARN_ONCE=0` to see it every time.
 
 ### Files and merge order
 
@@ -186,6 +186,15 @@ In a run where nobody watches (a cron job, `claude -p`, a background agent), an 
 Every deny, ask and warning adds one JSON line to `~/.claude/nine-lives.log`: time, rule id, decision, tool, the name of the working folder, and the first 80 characters of the command. Key formats and the values after `password=`, `token:`, `auth...:`, `session=`, `cookie:` and similar names are replaced with `[redacted]` (this can also hide harmless text such as `author: x`), and secret-type paths with `[secret-path]`; for Read and Grep only the file name is logged. The log moves to `nine-lives.log.1` at about 1 MB. A log that cannot be written is skipped; it never blocks a call. `"log": false` switches it off.
 
 `/nine-lives stats` (or `node hooks/guard.js stats [days]`) counts the lines per rule and decision, last 7 days by default. Use it to see which rules fire most and which ones to tune.
+
+### Sessions started before an install
+
+Claude Code loads plugin hooks when a session starts. A session that was already running when you installed or updated nine-lives keeps the old guard, or none at all, and nothing tells you.
+
+- When a new session starts, nine-lives looks for older `claude` processes. If it finds any, you see one line: how many, their process ids, and "Restart them". If all are newer, it says nothing.
+- `/nine-lives doctor` (or `node hooks/guard.js doctor`) prints the same check on demand.
+
+"Older" means started before this copy of `guard.js` was written to disk. It runs on a new start and on `--resume`. It uses `ps` and counts only your own user's `claude` processes (the binary, or Claude Code's `cli.js` run by node) on this machine.
 
 ### Prompt injection
 
@@ -307,7 +316,7 @@ nine-lives/
   commands/
     nine-lives.md        the /nine-lives command: shows the merged config, explains one rule
   hooks/
-    hooks.json           registers guard.js before Bash, Edit/Write and Read/Grep, and after WebFetch/WebSearch/Read/Bash
+    hooks.json           registers guard.js at session start, before Bash, Edit/Write and Read/Grep, and after WebFetch/WebSearch/Read/Bash
     guard.js             the whole guard: config loader, shell parser, rules, secret scan, output
   skills/
     nine-lives/
@@ -315,6 +324,8 @@ nine-lives/
   tests/
     run.sh               runs the tests
     run.js               feeds sample hook inputs to guard.js, checks the decision
+    bench.js             time per hook call
+  package.json           npm test, npm run test:bench (the plugin needs no npm install)
   LICENSE
   README.md
 ```
@@ -338,16 +349,19 @@ This is a set of guardrails, not a security audit. It catches the usual mistakes
 - `allowCommands` trusts what you write. A broad pattern is a broad hole.
 - Config edits always ask, but the check reads command text. A script that writes the config (`bash fix.sh`), a path built in a way the text does not show, or a tool outside Edit, Write and Bash can still change it. The six protected rules hold against an edit of the project file. Review changes to `.claude/nine-lives.json` in pull requests.
 - If you run Claude Code with permission prompts switched off, the prompt for a config edit may not appear.
-- Commands that name the plugin's own repo and mention "json" anywhere (`gh pr list -R you/nine-lives --json ...`) may ask as a config edit. See issue #7.
+- How the config-edit check reads a command: it fires when the text could name a config file: `lives` and `json` anywhere, a `.claude` folder, or a glob that matches a config name (`*`, `n*`, `nine-lives.js?n`), in any folder, since that folder can be a symlink made earlier in the same command. Only `count(*)` is left out: it cannot be a shell glob, and as a pattern it matches only names starting with `count(`. Then only plain reading passes: `cat`, `ls`, `grep`, `echo`, `cd` and similar, `find` without `-exec`, `-delete` or `-fprint`, `git diff/log/show/status/blame`, `git branch --show-current`, and `gh pr|issue view/list/checks/status/diff` and `gh repo view`, with no `>` redirect, one line, no `<<`, `#`, `$` or braces anywhere (`$'-exec'` and `{-exec,..}` change words after the check), no `VAR=x` prefix, no `git -c`, no `--web` and only plain ASCII. Anything else that names the plugin's own repo and says "json" still asks, for example `git add package.json` run inside a folder called `nine-lives`. See issue #7.
 - The guard is not a sandbox. A config file name built from character codes or decoded data (`chr()`, base64) is not seen. For untrusted code, use a container or a sandboxed user.
 
 ## Tests
 
 ```
-bash tests/run.sh
+bash tests/run.sh        # or: npm test
+npm run test:bench       # time per hook call; pass another guard.js path to compare
 ```
 
-Runs the guard against sample hook inputs: commands that must be blocked, asked, warned about or allowed, each mode and preset, config merge order, `allowCommands`, broken config files, the secret scan with its masking, the `outbound` rule, and the injection check (crafted hits, a normal README and blog page with no hit, and its speed on 200 KB). The older cases run under the `strict` preset, which is how every rule behaved before presets existed.
+Runs the guard against sample hook inputs: commands that must be blocked, asked, warned about or allowed, each mode and preset, config merge order, `allowCommands`, broken config files, the secret scan with its masking, the `outbound` rule, the injection check (crafted hits, a normal README and blog page with no hit, and its speed on 200 KB), the session check with a fake `ps`, and every config-edit bypass found in reviews so far.
+
+Measured 12 Dec 2026 on a small Linux server: node itself starts in about 18 ms; a hook call takes 26 to 31 ms for everyday Bash commands, 38 ms for a commit (secret scan) and 27 ms for 200 KB of output. The older cases run under the `strict` preset, which is how every rule behaved before presets existed.
 
 Tested with Claude Code 2.1.326.
 
