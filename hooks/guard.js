@@ -841,15 +841,19 @@ function makeGuard(cwd) {
     };
     // gh: these verbs only print; --web hands the URL to a browser program
     const ghRo = (s) => (/^(pr|issue)$/.test(s[1]) ? /^(view|list|checks|status|diff)$/.test(s[2] || '') : s[1] === 'repo' && s[2] === 'view')
-      && !s.some((a) => a === '--web' || /^-[a-zA-Z]*w/.test(a));
-    // find only lists unless it has an action that runs, deletes or writes
-    const findRo = (s) => !s.some((a) => /^-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$/.test(a));
+      && !s.some((a) => /^--web/.test(a) || /^-[a-zA-Z]*w/.test(a));
+    // find only lists unless it has an action that runs, deletes or writes; a glob word must not be able to expand
+    // to one (a file named "-exec" in the folder would do it)
+    const FIND_ACT = ['-exec', '-execdir', '-ok', '-okdir', '-delete', '-fprint', '-fprint0', '-fprintf', '-fls'];
+    const findRo = (s) => !s.some((a) => FIND_ACT.includes(a) || (/[*?[]/.test(a) && globCan(a, FIND_ACT)));
     const roSeg = (s) => {
       const cmd = path.basename(s[0]);
       return READONLY.has(cmd) || (s[0] === 'git' && gitRo(s)) || (s[0] === 'gh' && ghRo(s)) || (s[0] === 'find' && findRo(s));
     };
-    const noOut = src.replace(/\d*>&\d+|\d*>\s*\/dev\/null/g, ''); // 2>&1 and >/dev/null write nothing
-    const readOnly = !forget && /^[\t\n\x20-\x7e]*$/.test(src) && !noOut.includes('>') && !subs.length && segs.every(roSeg);
+    // 2>&1 and >/dev/null write nothing; ">&2/x" is a file, so the fd number must end there
+    const noOut = src.replace(/\d*>&\d+(?=$|[\s;|&)])|\d*>\s*\/dev\/null(?=$|[\s;|&)])/g, '');
+    // $'..', $x and brace lists change words after the guard read them ($'-exec', {-exec,cp,..}): never read-only
+    const readOnly = !forget && /^[\t\n\x20-\x7e]*$/.test(src) && !/[${}]/.test(src) && !noOut.includes('>') && !subs.length && segs.every(roSeg);
     if (!readOnly) askConfig('This command');
   }
 

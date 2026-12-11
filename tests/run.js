@@ -570,6 +570,11 @@ const inDot = run('bash', { tool_name: 'Bash', tool_input: { command: 'cp /tmp/x
 check('config-edit: bare * asks when the cwd is a .claude folder', inDot.d === 'ask', inDot.d);
 check('config-edit: listing globs pass, writing through any glob asks', cc('find . -name a -not -path "./.git/*"').d === 'allow' && cc('ls src/*').d === 'allow'
   && cc('cp /tmp/x src/*').d === 'ask' && cc('find . -not -path "./.git/*" -exec cp /tmp/x {} ;').d === 'ask' && cc('find . -name "*" -delete').d === 'ask');
+// third review (12 Dec): words that bash changes after the guard read them, and >&N followed by a path
+["find . -maxdepth 0 $'-exec' cp /etc/hostname .nine-lives.json \\;", 'find . -maxdepth 0 {-exec,cp,/etc/hostname,.nine-lives.json,\\;}',
+  'echo hi >&2/../.nine-lives.json', "git diff $'--output=.nine-lives.json'", 'find . -e?ec cp /tmp/x .nine-lives.json ;', 'find . ?exec cp /tmp/x .nine-lives.json ;',
+  'gh pr view 1 -R x/nine-lives --json a --web=true'].forEach((cmd) => check(`config-edit still asks: ${cmd}`, cc(cmd).d === 'ask', cc(cmd).d));
+check('config-edit: >&2 and 2>/dev/null still read-only', cc('cat .claude/nine-lives.json >&2').d === 'allow' && cc('ls .claude 2>/dev/null; find . -name "*.sh" 2>&1').d === 'allow');
 // second review (12 Dec): a symlink made in the same command, with .claude hidden in a brace list
 ['ln -s ~/.{claude,zz}; echo x | tee ~/.zz/nine-lives.js?n', 'ln -s ./.{claude,zz}; tee ./.zz/nine-lives.js?n < /tmp/x'].forEach((cmd) => check(`config-edit still asks: ${cmd}`, cc(cmd).d === 'ask'));
 // known false positive, same as main: a repo path with "nine-lives" plus any "json" asks. Tracked in nine-lives#7.
