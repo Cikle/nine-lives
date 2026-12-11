@@ -1,5 +1,5 @@
 {
-  "description": "nine-lives guards: block destructive git commands, secret reads and secret commits",
+  "description": "nine-lives guards: block destructive git commands, secret reads and secret commits; flag prompt injection in tool output",
   "hooks": {
     "PreToolUse": [
       {
@@ -28,6 +28,18 @@
           {
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.js\" read",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "WebFetch|WebSearch|Read|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.js\" post",
             "timeout": 10
           }
         ]
