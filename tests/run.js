@@ -227,6 +227,52 @@ ASK.forEach(([n, c, rk]) => { const r = bash(c, rk); check(`ask: ${n}`, r.d === 
 ALLOW.forEach(([n, c, rk]) => { const r = bash(c, rk); check(`allow: ${n}`, r.d === 'allow', `${c} -> ${r.d} ${r.reason.slice(0, 120)}`); });
 const nBlock = BLOCK.length; const nAllow = ALLOW.length; const nAsk = ASK.length;
 
+// Destructive families outside git (after gstack's /careful list). Strict preset: block; delete-outside asks.
+const WT = { dirty: path.join(tmp, 'wt-dirty'), clean: path.join(tmp, 'wt-clean') };
+g(R.feat, 'worktree', 'add', '-q', '-b', 'wt-d', WT.dirty); fs.writeFileSync(path.join(WT.dirty, 'new.txt'), 'x\n');
+g(R.feat, 'worktree', 'add', '-q', '-b', 'wt-c', WT.clean);
+const FAM_BLOCK = [
+  ['disk-wipe', 'dd if=/dev/zero of=/dev/sda bs=1M'], ['disk-wipe', 'mkfs.ext4 /dev/sdb1'], ['disk-wipe', 'sudo wipefs -a /dev/sdb'], ['disk-wipe', 'shred -n1 /dev/nvme0n1'],
+  ['data-delete', 'psql -c "DROP TABLE users"'], ['data-delete', 'mysql -e "drop database prod"'], ['data-delete', 'psql -c "TRUNCATE orders"'],
+  ['data-delete', 'sqlite3 app.db "DELETE FROM users"'], ['data-delete', 'dropdb prod'], ['data-delete', 'npx prisma migrate reset --force'],
+  ['data-delete', 'redis-cli FLUSHALL'], ['data-delete', 'bin/rails db:drop'],
+  ['infra-delete', 'terraform destroy -auto-approve'], ['infra-delete', 'tofu apply -destroy'], ['infra-delete', 'aws s3 rb s3://b --force'],
+  ['infra-delete', 'aws s3 rm s3://b --recursive'], ['infra-delete', 'aws ec2 terminate-instances --instance-ids i-1'], ['infra-delete', 'gcloud compute instances delete vm1'],
+  ['infra-delete', 'az group delete -n rg'], ['infra-delete', 'kubectl delete ns prod'], ['infra-delete', 'helm uninstall web'],
+  ['infra-delete', 'docker rm -f live-bot'], ['infra-delete', 'docker system prune -af'], ['infra-delete', 'docker volume rm data'],
+  ['infra-delete', 'docker compose down -v'], ['infra-delete', 'docker-compose down --volumes'],
+  ['rm-rf', 'find ~ -name "*.log" -delete'], ['rm-rf', 'find -L /srv -exec rm {} +'], ['rm-rf', 'find $DIR -delete'], ['rm-rf', 'rsync -a --delete src/ ~/backup/'],
+  ['rm-rf', 'rsync -a --delete-after src/ pi:/data/'],
+  ['infra-delete', 'kubectl -n prod delete pod web-1'], ['infra-delete', 'helm -n prod uninstall api'],
+  ['infra-delete', 'aws --profile prod s3 rm s3://b/ --recursive'], ['infra-delete', 'docker -H ssh://x rm -f web'],
+  ['obfuscated', 'rm${IFS}-rf${IFS}/'], ['obfuscated', 'cat$IFS/etc/hosts'], ['obfuscated', 'cat$IFS$9/etc/passwd'], ['obfuscated', "rm$IFS'-rf'$IFS/"], ['obfuscated', 'rm${IFS%??}-rf${IFS%??}/'], ['obfuscated', "bash -cm 'rm${IFS}-rf${IFS}/'"], ['obfuscated', 'git commit -m "$(rm${IFS}-rf${IFS}/)"'],
+  ['obfuscated', 'git commit -m "`cat$IFS/etc/hosts`"'],
+  ['infra-delete', 'docker buildx prune -af'], ['infra-delete', 'docker container rm -f web'], ['data-delete', 'npm exec prisma migrate reset'], ['obfuscated', 'echo cm0gLXJmIC8= | base64 -d | sh'], ['obfuscated', 'xxd -r -p x.hex | sudo bash'],
+  ['discard-changes', 'git stash drop'], ['discard-changes', 'git stash clear'], ['discard-changes', `git worktree remove --force ${WT.dirty}`],
+  ['history-rewrite', 'bfg --delete-files id_rsa'], ['history-rewrite', 'java -jar bfg-1.14.0.jar --strip-blobs-bigger-than 1M'],
+];
+FAM_BLOCK.forEach(([id, cmd]) => { const r = bash(cmd); check(`family block [${id}] ${cmd}`, r.d === 'deny' && r.reason.includes(`[${id}]`), `${r.d} ${r.reason.slice(0, 80)}`); });
+['shred -u ~/notes.txt', 'unlink ~/notes.txt', 'rm -f ~/notes.txt', 'rm /etc/hosts'].forEach((cmd) => {
+  const r = bash(cmd); check(`family ask [delete-outside] ${cmd}`, r.d === 'ask' && r.reason.includes('[delete-outside]'), r.d);
+});
+const FAM_ALLOW = ['dd if=in.img of=out.img', 'dd if=/dev/zero of=/dev/null count=1', 'psql -c "select 1"', 'psql -c "DELETE FROM users WHERE id = 3"',
+  'grep -rn "DROP TABLE" migrations/', 'terraform plan -destroy', 'aws s3 ls s3://b', 'aws s3 rm s3://b/one.txt', 'aws s3 rm s3://b --recursive --dryrun',
+  'kubectl get pods', 'docker rm old-container', 'docker ps -a', 'docker compose down', 'helm list', 'redis-cli GET k',
+  'find . -name "*.pyc" -delete', 'find build -type f -exec rm {} +', 'find ~ -name "*.log"', 'rsync -a --delete src/ ./mirror/', 'rsync -a src/ ~/backup/',
+  'unlink ./stale.lock', 'rm tmp.txt', 'git stash pop', 'git stash list', `git worktree remove --force ${WT.clean}`, 'git worktree remove ../gone',
+  'echo "$IFS_NOTE"', 'git commit -m "guard: catch $IFS tricks"', 'OLDIFS=$IFS; IFS=,', 'rg "prisma migrate reset" docs/', 'echo "run rails db:drop later"',
+  'docker run --rm alpine echo prune', 'helm install un ./chart', 'git commit -m "x: rm$IFS trick"','dd if=x of=/dev/shm/y','base64 -d key.b64 > out.bin', 'git commit -m "docs: never run docker system prune or DROP TABLE"'];
+FAM_ALLOW.forEach((cmd) => { const r = bash(cmd); check(`family allow ${cmd}`, r.d === 'allow', `${r.d} ${r.reason.slice(0, 100)}`); });
+const famPresets = () => {
+check('balanced: docker rm -f asks', c('docker rm -f bot').d === 'ask');
+check('balanced: DROP TABLE asks', c('psql -c "drop table t"').d === 'ask');
+check('balanced: rm outside file only warns', (() => { const r = c('rm -f /etc/hosts'); return r.d === 'allow' && r.ctx.includes('[delete-outside]'); })());
+check('relaxed: terraform destroy warns', (() => { const r = c('terraform destroy', 'feat', PRE('relaxed')); return r.d === 'allow' && r.ctx.includes('[infra-delete]'); })());
+check('relaxed: disk-wipe still blocks', c('mkfs.ext4 /dev/sdb1', 'feat', PRE('relaxed')).d === 'deny');
+check('unattended: kubectl delete becomes deny', c('kubectl delete pod x', 'feat', { NINE_LIVES_UNATTENDED: '1' }).d === 'deny');
+check('allowCommands lets one obfuscated command through', (() => { put(CFG, { allowCommands: ['rm${IFS}x'] }); const r = c('rm${IFS}x'); clear(); return r.d === 'allow'; })());
+};
+
 // Read / Grep guard
 const READ_BLOCK = ['/p/.env', '/p/.env.local', '/home/u/.ssh/id_rsa', '/p/certs/key.pem', '/p/credentials.json', '/p/secrets/token.txt', '/home/u/.aws/credentials'];
 const READ_ALLOW = ['/p/README.md', '/p/.env.example', '/p/src/env.js', '/home/u/.ssh/id_rsa.pub', '/p/docs/secrets-policy.md'];
@@ -284,6 +330,7 @@ const PRE = (preset) => ({ NINE_LIVES_PRESET: preset });
   check(`preset relaxed: ${cmd}`, c(cmd, rk, PRE('relaxed')).d === rl);
 });
 check('balanced warns on commit-main (context, no decision)', (() => { const r = c('git commit -m x', 'main'); return r.pd === undefined && r.ctx.includes('[commit-main]'); })());
+famPresets();
 
 // warnOnce: a warn rule speaks once per session; deny and ask always show
 const WO = path.join(tmp, 'warn-once');

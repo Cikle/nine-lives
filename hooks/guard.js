@@ -37,6 +37,11 @@ const RULES = {
   'repo-delete': ['Deleting a repository cannot be undone.', 'block', 'block', 'block'],
   'repo-visibility': ['Changing visibility can publish private code.', 'ask', 'ask', 'ask'],
   'pkill-pattern': ['It matches every process whose command line contains the text and can kill unrelated jobs.', 'ask', 'warn', 'warn'],
+  'disk-wipe': ['It erases a whole disk or partition; nothing on it comes back.', 'block', 'block', 'block'],
+  'data-delete': ['It drops or empties a database; the data is gone unless a backup exists.', 'block', 'ask', 'warn'],
+  'infra-delete': ['It deletes cloud resources, clusters, containers or volumes, often a running service or its data.', 'block', 'ask', 'warn'],
+  'delete-outside': ['It deletes a file outside the project, where git cannot bring it back.', 'ask', 'warn', 'warn'],
+  'obfuscated': ['A command hidden behind $IFS or a decoded string cannot be checked by any guard.', 'block', 'ask', 'warn'],
   'outbound': ['Sending data to an unknown host can leak code or secrets, often because a web page told the AI to.', 'ask', 'warn', 'warn'],
   // checked after the tool ran, so it only ever adds a note: any mode except "off" acts as "warn"
   'injection': ['Text in a web page, file or command output that gives orders to an AI can take over the session.', 'warn', 'warn', 'warn'],
@@ -44,7 +49,7 @@ const RULES = {
 const PRESETS = ['strict', 'balanced', 'relaxed'];
 const MODES = ['off', 'warn', 'ask', 'block'];
 // A project file may lower these only as far as "ask"; user file and env may switch them off.
-const FLOOR = new Set(['secret-read', 'env-dump', 'secret-scan', 'rm-rf', 'repo-delete', 'merge-admin']);
+const FLOOR = new Set(['secret-read', 'env-dump', 'secret-scan', 'rm-rf', 'repo-delete', 'merge-admin', 'disk-wipe']);
 const KEYS = ['preset', 'rules', 'protectedBranches', 'allowCommands', 'secretFiles', 'ignorePaths', 'outboundHosts', 'off', 'warnOnce', 'unattended', 'log'];
 const DEFAULT_HOSTS = ['github.com', 'api.github.com', '*.anthropic.com', 'localhost'];
 const list = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
@@ -384,30 +389,97 @@ function makeGuard(cwd) {
     return found;
   }
 
+  // a delete target: 'var' (built from a variable, cannot be checked), 'out' (outside the project and the temp
+  // folder, the project itself, .git, or another host), '' (fine)
+  function deleteTarget(t, cwdNow) {
+    let p = t;
+    if (p === '~' || p.startsWith('~/')) p = os.homedir() + p.slice(1);
+    p = p.replace(/^\$\{?HOME\}?/, os.homedir());
+    if (/[$`]/.test(p)) return 'var';
+    if (/^[^/]*:/.test(p)) return 'out'; // host:path (rsync, scp)
+    const tmp = real(os.tmpdir());
+    const abs = real(path.resolve(cwdNow, p));
+    const inside = abs.startsWith(root + path.sep);
+    const isGit = abs === path.join(root, '.git') || abs.startsWith(path.join(root, '.git') + path.sep);
+    const inTmp = !root.startsWith(tmp + path.sep) && abs.startsWith(tmp + path.sep);
+    return abs === root || isGit || !(inside || inTmp) ? 'out' : '';
+  }
+  function recursiveDelete(t, cwdNow, what, rootOk) {
+    const k = rootOk && real(path.resolve(cwdNow, t)) === root ? '' : deleteTarget(t, cwdNow);
+    if (k === 'var') hit('rm-rf', 'deny', `${what} on "${t}": the path uses a variable or substitution, so it cannot be checked.`, 'Use a literal path inside the project.');
+    else if (k === 'out') hit('rm-rf', 'deny', `${what} on "${t}" deletes outside the project folder (or the project itself / .git).`,
+      'Delete only named paths inside the project, or ask the user to run it themselves.');
+  }
+
   function rmCmd(args, cwdNow) {
     const dd = args.indexOf('--');
     const opts = dd < 0 ? args : args.slice(0, dd);
-    if (!opts.some((a) => a === '--recursive' || /^-[a-zA-Z]*[rR][a-zA-Z]*$/.test(a))) return;
     const targets = [...opts.filter((a) => !a.startsWith('-')), ...(dd < 0 ? [] : args.slice(dd + 1))];
-    const tmp = real(os.tmpdir());
-    for (const t of targets) {
-      let p = t;
-      if (p === '~' || p.startsWith('~/')) p = os.homedir() + p.slice(1);
-      p = p.replace(/^\$\{?HOME\}?/, os.homedir());
-      if (/[$`]/.test(p)) {
-        hit('rm-rf', 'deny', `rm -r on "${t}": the path uses a variable or substitution, so it cannot be checked.`,
-          'Use a literal path inside the project.');
-        continue;
-      }
-      const abs = real(path.resolve(cwdNow, p));
-      const inside = abs.startsWith(root + path.sep);
-      const isGit = abs === path.join(root, '.git') || abs.startsWith(path.join(root, '.git') + path.sep);
-      const inTmp = !root.startsWith(tmp + path.sep) && abs.startsWith(tmp + path.sep);
-      if (abs === root || isGit || !(inside || inTmp)) {
-        hit('rm-rf', 'deny', `recursive delete of "${t}" is outside the project folder (or is the project itself / .git).`,
-          'Delete only named paths inside the project, or ask the user to run it themselves.');
-      }
+    if (opts.some((a) => a === '--recursive' || /^-[a-zA-Z]*[rR][a-zA-Z]*$/.test(a))) targets.forEach((t) => recursiveDelete(t, cwdNow, 'recursive delete'));
+    else singleDelete('rm', targets, cwdNow);
+  }
+  function singleDelete(cmd, targets, cwdNow) { // a variable path is common in loops, so only literal paths count here
+    const t = targets.find((x) => deleteTarget(x, cwdNow) === 'out');
+    if (t) hit('delete-outside', 'ask', `\`${cmd}\` on "${t}" deletes a file outside the project.`, 'Delete only files inside the project or the temp folder, or ask the user.');
+  }
+
+  // Families of destructive commands outside git, after gstack's /careful list (see NOTICE); our own code.
+  const SQL_CLIENT = /^(psql|mysql|mariadb|sqlite3|duckdb|clickhouse-client|clickhouse|cockroach|sqlcmd|mongosh|mongo)$/;
+  const SQL_WIPE = /\bdrop\s+(table|database|schema)\b|\btruncate\s+(table\s+)?[\w."`]|\bdelete\s+from\s+[\w."`]+\s*(;|$)|\.drop(Database)?\(\s*\)/i;
+  function destructiveCmd(cmd, args, cwdNow) {
+    const pos = args.filter((a) => !a.startsWith('-'));
+    const seg = [cmd, ...args].join(' ');
+    const dry = args.some((a) => /^--dry-?run/.test(a));
+    if ((cmd === 'dd' && args.some((a) => /^of=\/dev\/(?!(null|zero|stdout|stderr|tty)$|shm\/|fd\/)/.test(a))) || /^mkfs(\.|$)/.test(cmd)
+      || (cmd === 'wipefs' && args.some((a) => /^(-[a-zA-Z]*a[a-zA-Z]*|--all)$/.test(a))) || (cmd === 'shred' && pos.some((a) => a.startsWith('/dev/')))) {
+      hit('disk-wipe', 'deny', `\`${cmd}\` here erases a disk or partition.`, 'Ask the user to do it themselves.');
+      return;
     }
+    if ((SQL_CLIENT.test(cmd) && SQL_WIPE.test(args.join(' '))) || cmd === 'dropdb' || (cmd === 'redis-cli' && pos.some((a) => /^flush(all|db)$/i.test(a)))
+      || (/^(prisma|supabase|rails|rake|npx|pnpx|bunx|npm|pnpm|yarn|bun|bundle)$/.test(cmd) && /\bprisma\s+migrate\s+reset\b|\bsupabase\s+db\s+reset\b|\b(rails|rake)\s+db:(drop|reset)\b/.test(seg))) {
+      hit('data-delete', 'ask', `\`${cmd}\` drops or empties a database.`, 'Use a test database, or take a backup and ask the user first.');
+      return;
+    }
+    // pos keeps the values of global options (kubectl -n prod delete), so verbs are found by name, not by place
+    const next = (w) => pos[pos.indexOf(w) + 1] || '';
+    const docker = cmd === 'docker' || cmd === 'podman';
+    const dv = docker ? pos.find((a) => /^(rm|compose|system|volume|image|container|builder|buildx|network|run|exec|create|build|ps|logs|start|stop|restart|pull|push)$/.test(a)) : '';
+    const hv = cmd === 'helm' ? pos.find((a) => /^(install|upgrade|uninstall|delete|del|un|list|ls|status|template|repo|get|history|rollback|pull|push|lint|package|show|search|dependency|plugin|env|version|create|test|registry|verify)$/.test(a)) : '';
+    const compose = cmd === 'docker-compose' || dv === 'compose';
+    const s3 = pos.indexOf('s3') >= 0 ? next('s3') : '';
+    if (!dry && ((/^(terraform|tofu)$/.test(cmd) && (pos.includes('destroy') || (pos.includes('apply') && args.includes('-destroy'))))
+      || (cmd === 'aws' && (pos.some((a) => /^(delete|terminate|remove)-/.test(a)) || s3 === 'rb' || (s3 === 'rm' && args.includes('--recursive'))))
+      || ((cmd === 'gcloud' || cmd === 'az') && pos.includes('delete'))
+      || (cmd === 'kubectl' && pos.includes('delete')) || /^(uninstall|delete|del|un)$/.test(hv || '')
+      || ((dv === 'rm' || (dv === 'container' && /^(rm|remove)$/.test(next(dv)))) && args.some((a) => a === '--force' || /^-[a-zA-Z]*f/.test(a)))
+      || (/^(system|volume|image|container|builder|buildx|network)$/.test(dv || '') && (next(dv) === 'prune' || (dv === 'volume' && /^(rm|remove)$/.test(next(dv)))))
+      || (compose && pos.includes('down') && args.some((a) => a === '--volumes' || /^-[a-zA-Z]*v/.test(a))))) {
+      hit('infra-delete', 'ask', `\`${seg.slice(0, 60)}\` deletes infrastructure, containers or volumes.`, 'Check what it removes first (a dry run, `docker ps`), and get the user\'s go for anything live.');
+      return;
+    }
+    if (cmd === 'find' && args.some((a, i) => a === '-delete' || (/^-(exec|execdir|ok|okdir)$/.test(a) && /^(rm|shred|unlink)$/.test(path.basename(args[i + 1] || ''))))) {
+      let s = 0; while (/^-([HLP]|O\d*|D)$/.test(args[s] || '')) s += args[s] === '-D' ? 2 : 1; // find's own leading options
+      const k = args.findIndex((a, i) => i >= s && /^[-(!]/.test(a));
+      const roots = args.slice(s, k < 0 ? args.length : k);
+      // find . -name '*.pyc' -delete is everyday cleanup, so the project root itself is a fine start point
+      (roots.length ? roots : ['.']).forEach((t) => recursiveDelete(t, cwdNow, 'find with a delete action', true));
+    } else if (cmd === 'rsync' && args.some((a) => /^--(delete|del$|remove-source-files)/.test(a))) {
+      const dst = pos[pos.length - 1];
+      if (dst) recursiveDelete(dst, cwdNow, 'rsync --delete');
+    } else if (cmd === 'shred' || cmd === 'unlink') singleDelete(cmd, pos, cwdNow);
+    else if (cmd === 'bfg' || (cmd === 'java' && args.some((a) => /bfg[\w.-]*\.jar$/i.test(a)))) {
+      hit('history-rewrite', 'deny', 'BFG rewrites the history of the whole repo.', 'Ask the user; do it on a fresh clone, never on the shared main.');
+    }
+  }
+  // the guard reads the command as text; $IFS or a decoded string piped to a shell runs something it never saw
+  function checkObfuscated(src) {
+    // any $IFS / ${IFS...} counts, except a saved copy (OLDIFS=$IFS) and a commit / PR message that names it
+    // only the exact message flags, and never a double-quoted value with $( or a backtick (that part runs)
+    const bare = src.replace(/(?:^|\s)(?:-a?m|--message|--title|--body)[=\s]+("(?:[^"\\`$]|\\.|\$(?!\())*"|'[^']*')/g, ' ')
+      .replace(/(?:^|[\s;&|(])[A-Za-z_]\w*=\$\{?IFS\}?(?=$|[\s;&|)])/g, ' ');
+    if (!/\$\{?IFS\b/.test(bare) && !/\b(base64\s+(-[a-zA-Z]*[dD]|--decode)|xxd\s+-[a-zA-Z]*r|openssl\s+(enc\s+)?-?base64\s+-d)[^;&\n]*\|\s*(sudo\s+)?(env\s+)?(ba|z|da|k)?sh\b/.test(src)) return;
+    const prev = curSeg; curSeg = src.trim();
+    try { hit('obfuscated', 'ask', 'the command hides what it runs ($IFS or a decoded string piped to a shell), so it cannot be checked.', 'Write the command out in plain text.'); } finally { curSeg = prev; }
   }
 
   function gitCmd(args, ctx) {
@@ -510,6 +582,15 @@ function makeGuard(cwd) {
         if ((longs.has('--staged') || hasS('S')) && !(longs.has('--worktree') || hasS('W'))) break;
         if ([...pos, ...after].some((p) => BROAD.includes(p)) && dirty(dir)) hit('discard-changes', 'deny',
           '`restore .` overwrites all uncommitted changes.', 'Commit or `git stash` first, or restore one named file.');
+        break;
+      }
+      case 'stash':
+        if (pos[0] === 'drop' || pos[0] === 'clear') hit('discard-changes', 'deny', `\`stash ${pos[0]}\` deletes stashed work for good.`, 'Leave the stash, or `git stash pop` it onto a branch and commit.');
+        break;
+      case 'worktree': {
+        if (pos[0] !== 'remove' || !(longs.has('--force') || hasS('f')) || !pos[1]) break;
+        const s = git(path.resolve(dir, pos[1]), ['status', '--porcelain']);
+        if (s && s.trim()) hit('discard-changes', 'deny', `that worktree has uncommitted or untracked files; \`worktree remove --force\` deletes them.`, 'Commit or move the work first, then remove it without --force.');
         break;
       }
       case 'rebase':
@@ -655,6 +736,7 @@ function makeGuard(cwd) {
     if (cmd === 'git') { gitCmd(args, ctx); return; }
     if (cmd === 'gh') { ghCmd(args); return; }
     if (cmd === 'rm') { rmCmd(args, ctx.cwd); return; }
+    destructiveCmd(cmd, args, ctx.cwd);
     // pkill: the value after -u/-g/-P/... is an option value, not a pattern (pkill -u bob kills by user only)
     const pkillPattern = () => args.some((a, i) => !a.startsWith('-') && !/^(-[gGPstuUFd]|--(signal|euid|uid|group|pgroup|parent|session|terminal|pidfile|ns|nslist|delimiter))$/.test(args[i - 1] || ''));
     if (cmd === 'killall' || (cmd === 'pkill' && pkillPattern())) {
@@ -724,7 +806,7 @@ function makeGuard(cwd) {
     if (!readOnly) askConfig('This command');
   }
 
-  return { hits, hit, analyzeString, isSecretPath, cfg, checkConfigFile, checkConfigCommand };
+  return { hits, hit, analyzeString, isSecretPath, cfg, checkConfigFile, checkConfigCommand, checkObfuscated };
 }
 
 // ---------- output ----------
@@ -1032,6 +1114,7 @@ function main() {
     [ti.file_path, ti.notebook_path, ti.path, ...(Array.isArray(ti.edits) ? ti.edits.map((e) => e && e.file_path) : [])].forEach((p) => g.checkConfigFile(p));
   } else if (typeof ti.command === 'string') {
     g.analyzeString(ti.command, { cwd }, 0);
+    g.checkObfuscated(ti.command);
     g.checkConfigCommand(ti.command);
   }
   // "auto": Claude Code's dontAsk mode is the one reliable sign that no one answers prompts (claude -p reports "default")
