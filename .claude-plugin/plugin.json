@@ -1,6 +1,6 @@
 {
   "name": "nine-lives",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Safe defaults for Claude Code sessions that commit and push: a git/secrets workflow skill plus hooks that enforce it.",
   "author": { "name": "cikle" },
   "homepage": "https://github.com/cikle/nine-lives",

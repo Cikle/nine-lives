@@ -393,11 +393,15 @@ function makeGuard(cwd) {
   // a delete target: 'var' (built from a variable, cannot be checked), 'out' (outside the project and the temp
   // folder, the project itself, .git, or another host), '' (fine)
   // temp folders: os.tmpdir() ($TMPDIR) and /tmp, which agents use even when $TMPDIR points elsewhere (nine-lives#5)
-  const TMPS = [...new Set([os.tmpdir(), ...(process.platform === 'win32' ? [] : ['/tmp'])].map((d) => real(d)))];
+  const TMPS = [...new Set([os.tmpdir(), ...(process.platform === 'win32' ? [] : ['/tmp'])].map((d) => real(d)))]
+    .filter((d) => d !== path.parse(d).root); // TMPDIR=/ would make every path a temp path
   function deleteTarget(t, cwdNow) {
     let p = t;
     if (p === '~' || p.startsWith('~/')) p = os.homedir() + p.slice(1);
-    p = p.replace(/^\$\{?HOME\}?(?=\/|$)/, os.homedir()).replace(/^\$\{?TMPDIR\}?(?=\/|$)/, os.tmpdir());
+    else if (p.startsWith('~')) return 'out'; // ~user is another user's home
+    p = p.replace(/^\$\{?HOME\}?(?=\/|$)/, os.homedir());
+    // bash expands an unset or empty $TMPDIR to "", so "$TMPDIR/home" is /home: only a set one is a known path
+    if (process.env.TMPDIR) p = p.replace(/^\$\{?TMPDIR\}?(?=\/|$)/, os.tmpdir());
     if (/[$`]/.test(p)) return 'var';
     if (/^[^/]*:/.test(p)) return 'out'; // host:path (rsync, scp)
     const abs = real(path.resolve(cwdNow, p));
@@ -406,32 +410,40 @@ function makeGuard(cwd) {
     // a glob in the first folder under a temp dir (/tmp/*, /tmp/tmux-*, /tmp/*/x) can hit other programs' files,
     // tmux and ssh sockets included; only Claude's own (/tmp/claude-*) may be matched that way
     const wide = (tmp) => { const f = abs.slice(tmp.length + 1).split(path.sep)[0]; return /[*?[{]/.test(f) && !/^claude-[^*?[{]*\*?$/.test(f); };
-    const inTmp = TMPS.some((tmp) => !root.startsWith(tmp + path.sep) && abs.startsWith(tmp + path.sep) && !wide(tmp));
-    return abs === root || isGit || !(inside || inTmp) ? 'out' : '';
+    // every temp root that holds the path must agree ($TMPDIR can itself sit inside /tmp)
+    const tmps = TMPS.filter((tmp) => abs.startsWith(tmp + path.sep));
+    const inTmp = tmps.length > 0 && tmps.every((tmp) => !root.startsWith(tmp + path.sep) && !wide(tmp));
+    return abs === root || isGit || TMPS.includes(abs) || !(inside || inTmp) ? 'out' : '';
   }
-  function recursiveDelete(t, cwdNow, what, rootOk) {
-    const k = rootOk && real(path.resolve(cwdNow, t)) === root ? '' : deleteTarget(t, cwdNow);
-    if (k === 'var') hit('rm-rf', 'deny', `${what} on "${t}": the path uses a variable or substitution, so it cannot be checked.`, 'Use a literal path inside the project.');
+  // the worst verdict over every folder the command may run in (see cdTo); a relative path after an unknown cd is 'var'
+  function targetKind(t, ctx, rootOk) {
+    if (ctx.lost && !/^([/~]|\$\{?(HOME|TMPDIR)\b)/.test(t)) return 'var';
+    const ks = (ctx.dirs || [ctx.cwd]).map((d) => (rootOk && real(path.resolve(d, t)) === root ? '' : deleteTarget(t, d)));
+    return ks.includes('var') ? 'var' : ks.includes('out') ? 'out' : '';
+  }
+  function recursiveDelete(t, ctx, what, rootOk) {
+    const k = targetKind(t, ctx, rootOk);
+    if (k === 'var') hit('rm-rf', 'deny', `${what} on "${t}": the path ${ctx.lost && !/[$`]/.test(t) ? 'is relative to a folder set by a cd the guard cannot follow' : 'uses a variable or substitution'}, so it cannot be checked.`, 'Use a literal path inside the project.');
     else if (k === 'out') hit('rm-rf', 'deny', `${what} on "${t}" deletes outside the project folder (or the project itself / .git).`,
       'Delete only named paths inside the project, or ask the user to run it themselves.');
   }
 
-  function rmCmd(args, cwdNow) {
+  function rmCmd(args, ctx) {
     const dd = args.indexOf('--');
     const opts = dd < 0 ? args : args.slice(0, dd);
     const targets = [...opts.filter((a) => !a.startsWith('-')), ...(dd < 0 ? [] : args.slice(dd + 1))];
-    if (opts.some((a) => a === '--recursive' || /^-[a-zA-Z]*[rR][a-zA-Z]*$/.test(a))) targets.forEach((t) => recursiveDelete(t, cwdNow, 'recursive delete'));
-    else singleDelete('rm', targets, cwdNow);
+    if (opts.some((a) => a === '--recursive' || /^-[a-zA-Z]*[rR][a-zA-Z]*$/.test(a))) targets.forEach((t) => recursiveDelete(t, ctx, 'recursive delete'));
+    else singleDelete('rm', targets, ctx);
   }
-  function singleDelete(cmd, targets, cwdNow) { // a variable path is common in loops, so only literal paths count here
-    const t = targets.find((x) => deleteTarget(x, cwdNow) === 'out');
+  function singleDelete(cmd, targets, ctx) { // a variable path is common in loops, so only literal paths count here
+    const t = targets.find((x) => targetKind(x, { ...ctx, lost: false }) === 'out');
     if (t) hit('delete-outside', 'ask', `\`${cmd}\` on "${t}" deletes a file outside the project.`, 'Delete only files inside the project or the temp folder, or ask the user.');
   }
 
   // Families of destructive commands outside git, after gstack's /careful list (see NOTICE); our own code.
   const SQL_CLIENT = /^(psql|mysql|mariadb|sqlite3|duckdb|clickhouse-client|clickhouse|cockroach|sqlcmd|mongosh|mongo)$/;
   const SQL_WIPE = /\bdrop\s+(table|database|schema)\b|\btruncate\s+(table\s+)?[\w."`]|\bdelete\s+from\s+[\w."`]+\s*(;|$)|\.drop(Database)?\(\s*\)/i;
-  function destructiveCmd(cmd, args, cwdNow) {
+  function destructiveCmd(cmd, args, ctx) {
     const pos = args.filter((a) => !a.startsWith('-'));
     const seg = [cmd, ...args].join(' ');
     const dry = args.some((a) => /^--dry-?run/.test(a));
@@ -467,11 +479,11 @@ function makeGuard(cwd) {
       const k = args.findIndex((a, i) => i >= s && /^[-(!]/.test(a));
       const roots = args.slice(s, k < 0 ? args.length : k);
       // find . -name '*.pyc' -delete is everyday cleanup, so the project root itself is a fine start point
-      (roots.length ? roots : ['.']).forEach((t) => recursiveDelete(t, cwdNow, 'find with a delete action', true));
+      (roots.length ? roots : ['.']).forEach((t) => recursiveDelete(t, ctx, 'find with a delete action', true));
     } else if (cmd === 'rsync' && args.some((a) => /^--(delete|del$|remove-source-files)/.test(a))) {
       const dst = pos[pos.length - 1];
-      if (dst) recursiveDelete(dst, cwdNow, 'rsync --delete');
-    } else if (cmd === 'shred' || cmd === 'unlink') singleDelete(cmd, pos, cwdNow);
+      if (dst) recursiveDelete(dst, ctx, 'rsync --delete');
+    } else if (cmd === 'shred' || cmd === 'unlink') singleDelete(cmd, pos, ctx);
     else if (cmd === 'bfg' || (cmd === 'java' && args.some((a) => /bfg[\w.-]*\.jar$/i.test(a)))) {
       hit('history-rewrite', 'deny', 'BFG rewrites the history of the whole repo.', 'Ask the user; do it on a fresh clone, never on the shared main.');
     }
@@ -488,10 +500,10 @@ function makeGuard(cwd) {
   }
 
   function gitCmd(args, ctx) {
-    let dir = ctx.cwd; let i = 0;
+    let dir = ctx.cwd; let i = 0; const cs = [];
     while (i < args.length && args[i].startsWith('-')) {
       const a = args[i];
-      if (a === '-C') { dir = path.resolve(dir, args[i + 1] || '.'); i += 2; continue; }
+      if (a === '-C') { cs.push(args[i + 1] || '.'); dir = path.resolve(dir, args[i + 1] || '.'); i += 2; continue; }
       if (a === '-c') {
         if (/^alias\./i.test(args[i + 1] || '')) {
           hit('config-alias', 'deny', 'defining a git alias on the command line can hide a blocked command.', 'Run the real git command instead.');
@@ -518,10 +530,13 @@ function makeGuard(cwd) {
     const isProt = (b) => !!b && PROTECTED.includes(b);
     // named paths with changes (pathspecs relative to dir; "." = this folder down). wt: only changes not staged yet,
     // for a restore from the index, which leaves staged work alone
-    const dirtyPaths = (ps, wt) => {
-      const s = ps.length && git(dir, wt ? ['diff', '--name-only', '--', ...ps] : ['status', '--porcelain', '--untracked-files=no', '--', ...ps]);
+    // every folder a cd earlier in the command may have left us in; unknown (cd $X) counts as dirty: when unsure, block
+    const dirs = [...new Set((ctx.dirs || [ctx.cwd]).map((d) => cs.reduce((x, y) => path.resolve(x, y), d)))];
+    const lost = !!ctx.lost && !cs.some((x) => path.isAbsolute(x));
+    const dirtyPaths = (ps, wt) => !!ps.length && (lost || dirs.some((d) => {
+      const s = git(d, wt ? ['diff', '--name-only', '--', ...ps] : ['status', '--porcelain', '--untracked-files=no', '--', ...ps]);
       return !!(s && s.trim());
-    };
+    }));
 
     switch (sub) {
       case 'push': {
@@ -588,11 +603,12 @@ function makeGuard(cwd) {
           if (pos.length > 1) paths = pos.slice(1);
           else if (BROAD.includes(target) || git(dir, ['rev-parse', '--verify', '-q', target + '^{commit}']) === null) { paths = pos; fromIndex = true; }
         }
+        if (longs.has('--pathspec-from-file')) { paths = [...paths, '.']; fromIndex = false; } // the paths are in a file: treat it as "."
         if (mk && target) branches[dir] = target;
         else if (sub === 'switch' && target) branches[dir] = target;
         else if (sub === 'checkout' && target && dd < 0 && pos.length === 1 && !paths.length) branches[dir] = target;
         const force = longs.has('--force') || longs.has('--discard-changes') || hasS('f');
-        if ((force && dirty(dir)) || (sub === 'checkout' && dirtyPaths(paths, fromIndex))) hit('discard-changes', 'deny',
+        if ((force && (lost || dirs.some(dirty))) || (sub === 'checkout' && dirtyPaths(paths, fromIndex))) hit('discard-changes', 'deny',
           'this would overwrite uncommitted changes in your working tree.', 'Commit or `git stash` your work first.');
         break;
       }
@@ -600,7 +616,8 @@ function makeGuard(cwd) {
         if ((longs.has('--staged') || hasS('S')) && !(longs.has('--worktree') || hasS('W'))) break;
         const val = new Set(); // the value after -s / --source is a commit, not a path
         rest.forEach((a, k) => { if (a === '-s' || (a.length > 4 && '--source'.startsWith(a))) val.add(k + 1); });
-        const paths = [...rest.filter((a, k) => (dd < 0 || k < dd) && !a.startsWith('-') && !val.has(k)), ...after];
+        const paths = [...rest.filter((a, k) => (dd < 0 || k < dd) && !a.startsWith('-') && !val.has(k)), ...after,
+          ...(longs.has('--pathspec-from-file') ? ['.'] : [])]; // the paths are in a file: treat it as "."
         // the worktree is restored from the index unless --staged is given too, which overwrites the index as well
         if (dirtyPaths(paths, !(longs.has('--staged') || hasS('S')))) hit('discard-changes', 'deny',
           '`restore` overwrites uncommitted changes in those files.', 'Commit or `git stash` first.');
@@ -611,8 +628,8 @@ function makeGuard(cwd) {
         break;
       case 'worktree': {
         if (pos[0] !== 'remove' || !(longs.has('--force') || hasS('f')) || !pos[1]) break;
-        const s = git(path.resolve(dir, pos[1]), ['status', '--porcelain']);
-        if (s && s.trim()) hit('discard-changes', 'deny', `that worktree has uncommitted or untracked files; \`worktree remove --force\` deletes them.`, 'Commit or move the work first, then remove it without --force.');
+        const wtDirty = (d) => { const s = git(path.resolve(d, pos[1]), ['status', '--porcelain']); return !!(s && s.trim()); };
+        if ((lost && !path.isAbsolute(pos[1])) || dirs.some(wtDirty)) hit('discard-changes', 'deny', `that worktree has uncommitted or untracked files; \`worktree remove --force\` deletes them.`, 'Commit or move the work first, then remove it without --force.');
         break;
       }
       case 'rebase': {
@@ -759,8 +776,8 @@ function makeGuard(cwd) {
     if (cmd === 'eval') { analyzeString(args.join(' '), ctx, depth + 1); return; }
     if (cmd === 'git') { gitCmd(args, ctx); return; }
     if (cmd === 'gh') { ghCmd(args); return; }
-    if (cmd === 'rm') { rmCmd(args, ctx.cwd); return; }
-    destructiveCmd(cmd, args, ctx.cwd);
+    if (cmd === 'rm') { rmCmd(args, ctx); return; }
+    destructiveCmd(cmd, args, ctx);
     // pkill: the value after -u/-g/-P/... is an option value, not a pattern (pkill -u bob kills by user only)
     const pkillPattern = () => args.some((a, i) => !a.startsWith('-') && !/^(-[gGPstuUFd]|--(signal|euid|uid|group|pgroup|parent|session|terminal|pidfile|ns|nslist|delimiter))$/.test(args[i - 1] || ''));
     if (cmd === 'killall' || (cmd === 'pkill' && pkillPattern())) {
@@ -793,8 +810,23 @@ function makeGuard(cwd) {
   function analyzeString(src, ctx, depth) {
     if (depth > 5) return;
     const { segs, subs } = split(stripHeredocs(src));
-    segs.forEach((s) => analyzeSeg(s, ctx, depth));
-    subs.forEach((s) => analyzeString(s, ctx, depth + 1));
+    const c = { cwd: ctx.cwd, dirs: (ctx.dirs || [ctx.cwd]).slice(), lost: !!ctx.lost };
+    segs.forEach((s) => { cdTo(s, c); analyzeSeg(s, c, depth); });
+    subs.forEach((s) => analyzeString(s, c, depth + 1));
+  }
+  // A cd moves later commands to another folder. A subshell "(cd x; ...)" undoes it, so every folder seen counts
+  // (dirs, worst case), and a cd the guard cannot follow (cd $X, cd -, popd) makes the folder unknown (lost).
+  // shortcut: CDPATH is ignored, upgrade if agents start setting it.
+  function cdTo(words, c) {
+    let w = words.filter((x, k) => k > 0 || !/^[A-Za-z_]\w*=/.test(x));
+    while (/^(builtin|command)$/.test(w[0] || '')) w = w.slice(1);
+    if (!/^(cd|pushd|popd)$/.test(w[0] || '')) return;
+    const a = w.slice(1).filter((x) => !/^-[LPe@]+$/.test(x) && x !== '--');
+    let t = a[0];
+    if (w[0] === 'popd' || (w[0] === 'pushd' && (t === undefined || /^[+-]\d/.test(t))) || t === '-'
+      || (t !== undefined && /[$`*?[{]|^~[^/]/.test(t))) { c.lost = true; return; }
+    t = t === undefined ? os.homedir() : t.replace(/^~(?=\/|$)/, os.homedir());
+    c.cwd = path.resolve(c.cwd, t); c.dirs.push(c.cwd);
   }
 
   // Config edits: always "ask", whatever the config says. Not a rule, so no mode, off switch or allowCommands touches it.
