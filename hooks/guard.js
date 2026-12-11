@@ -474,7 +474,8 @@ function makeGuard(cwd) {
   // the guard reads the command as text; $IFS or a decoded string piped to a shell runs something it never saw
   function checkObfuscated(src) {
     // any $IFS / ${IFS...} counts, except a saved copy (OLDIFS=$IFS) and a commit / PR message that names it
-    const bare = src.replace(/(?:^|\s)(?:-[a-zA-Z]*m|--message|--title|--body)[=\s]+("(?:[^"\\]|\\.)*"|'[^']*')/g, ' ')
+    // only the exact message flags, and never a double-quoted value with $( or a backtick (that part runs)
+    const bare = src.replace(/(?:^|\s)(?:-a?m|--message|--title|--body)[=\s]+("(?:[^"\\`$]|\\.|\$(?!\())*"|'[^']*')/g, ' ')
       .replace(/(?:^|[\s;&|(])[A-Za-z_]\w*=\$\{?IFS\}?(?=$|[\s;&|)])/g, ' ');
     if (!/\$\{?IFS\b/.test(bare) && !/\b(base64\s+(-[a-zA-Z]*[dD]|--decode)|xxd\s+-[a-zA-Z]*r|openssl\s+(enc\s+)?-?base64\s+-d)[^;&\n]*\|\s*(sudo\s+)?(env\s+)?(ba|z|da|k)?sh\b/.test(src)) return;
     const prev = curSeg; curSeg = src.trim();
