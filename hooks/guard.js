@@ -2,6 +2,7 @@
 // nine-lives guard: PreToolUse hook for Claude Code. No dependencies.
 // Usage: guard.js bash   (Bash tool)   |   guard.js read   (Read / Grep tools)
 //        guard.js config [why <rule>]   (what the /nine-lives command prints)   |   guard.js stats [days]
+//        guard.js doctor   (claude sessions older than this install)   |   guard.js session   (SessionStart hook)
 // Reads the hook JSON from stdin. Prints a PreToolUse decision JSON (deny / ask) or a warning as context.
 // Fails open: if the input cannot be parsed or the guard crashes, it allows the call.
 // Config: see README. Rule ids, default modes per preset and reasons live in RULES below.
@@ -391,17 +392,18 @@ function makeGuard(cwd) {
 
   // a delete target: 'var' (built from a variable, cannot be checked), 'out' (outside the project and the temp
   // folder, the project itself, .git, or another host), '' (fine)
+  // temp folders: os.tmpdir() ($TMPDIR) and /tmp, which agents use even when $TMPDIR points elsewhere (nine-lives#5)
+  const TMPS = [...new Set([os.tmpdir(), ...(process.platform === 'win32' ? [] : ['/tmp'])].map((d) => real(d)))];
   function deleteTarget(t, cwdNow) {
     let p = t;
     if (p === '~' || p.startsWith('~/')) p = os.homedir() + p.slice(1);
-    p = p.replace(/^\$\{?HOME\}?/, os.homedir());
+    p = p.replace(/^\$\{?HOME\}?(?=\/|$)/, os.homedir()).replace(/^\$\{?TMPDIR\}?(?=\/|$)/, os.tmpdir());
     if (/[$`]/.test(p)) return 'var';
     if (/^[^/]*:/.test(p)) return 'out'; // host:path (rsync, scp)
-    const tmp = real(os.tmpdir());
     const abs = real(path.resolve(cwdNow, p));
     const inside = abs.startsWith(root + path.sep);
     const isGit = abs === path.join(root, '.git') || abs.startsWith(path.join(root, '.git') + path.sep);
-    const inTmp = !root.startsWith(tmp + path.sep) && abs.startsWith(tmp + path.sep);
+    const inTmp = TMPS.some((tmp) => !root.startsWith(tmp + path.sep) && abs.startsWith(tmp + path.sep));
     return abs === root || isGit || !(inside || inTmp) ? 'out' : '';
   }
   function recursiveDelete(t, cwdNow, what, rootOk) {
@@ -510,11 +512,13 @@ function makeGuard(cwd) {
     const hasS = (c) => shorts.includes(c);
     const pos = rest.filter((a) => !a.startsWith('-'));
     const after = dd < 0 ? [] : rest.slice(dd + 1);
-    const cur = branch(dir);
     const isProt = (b) => !!b && PROTECTED.includes(b);
+    // dirty named paths (pathspecs relative to dir); "." covers the whole tree as before
+    const dirtyPaths = (ps) => { const s = ps.length && git(dir, ['status', '--porcelain', '--untracked-files=no', '--', ...ps]); return !!(s && s.trim()); };
 
     switch (sub) {
       case 'push': {
+        const cur = branch(dir);
         const refspecs = pos.slice(1);
         const dst = (r) => {
           let d = r.replace(/^\+/, '');
@@ -538,6 +542,7 @@ function makeGuard(cwd) {
       case 'commit': {
         if (longs.has('--no-verify') || hasS('n')) hit('no-verify', 'deny', '--no-verify skips the project\'s commit hooks (tests, lint, secret checks).',
           'Run the commit without it and fix what the hook reports.');
+        const cur = branch(dir);
         const hasHead = git(dir, ['rev-parse', '--verify', '-q', 'HEAD']) !== null;
         if (isProt(cur) && hasHead) hit('commit-main', 'deny', `committing (or amending) directly on ${cur} puts unreviewed work on the main line.`,
           'Create a branch first: `git switch -c <short-name>`, then commit there.');
@@ -569,19 +574,27 @@ function makeGuard(cwd) {
       case 'switch': {
         const mk = (sub === 'switch' ? hasS('c') || hasS('C') : hasS('b') || hasS('B'));
         const target = pos[0];
+        // without "--": "checkout <file>" and "checkout <tree-ish> <file>..." overwrite files too
+        let paths = after;
+        if (sub === 'checkout' && !mk && dd < 0 && target) {
+          if (pos.length > 1) paths = pos.slice(1);
+          else if (BROAD.includes(target) || git(dir, ['rev-parse', '--verify', '-q', target + '^{commit}']) === null) paths = pos;
+        }
         if (mk && target) branches[dir] = target;
         else if (sub === 'switch' && target) branches[dir] = target;
-        else if (sub === 'checkout' && target && dd < 0 && pos.length === 1 && !BROAD.includes(target)) branches[dir] = target;
-        const paths = dd >= 0 ? after : (pos.length === 1 && BROAD.includes(pos[0]) ? pos : []);
+        else if (sub === 'checkout' && target && dd < 0 && pos.length === 1 && !paths.length) branches[dir] = target;
         const force = longs.has('--force') || longs.has('--discard-changes') || hasS('f');
-        if ((force || paths.some((p) => BROAD.includes(p))) && dirty(dir)) hit('discard-changes', 'deny',
-          'this would overwrite uncommitted changes in your working tree.', 'Commit or `git stash` your work first, or restore one named file.');
+        if ((force && dirty(dir)) || dirtyPaths(paths)) hit('discard-changes', 'deny',
+          'this would overwrite uncommitted changes in your working tree.', 'Commit or `git stash` your work first.');
         break;
       }
       case 'restore': {
         if ((longs.has('--staged') || hasS('S')) && !(longs.has('--worktree') || hasS('W'))) break;
-        if ([...pos, ...after].some((p) => BROAD.includes(p)) && dirty(dir)) hit('discard-changes', 'deny',
-          '`restore .` overwrites all uncommitted changes.', 'Commit or `git stash` first, or restore one named file.');
+        const val = new Set(); // the value after -s / --source is a commit, not a path
+        rest.forEach((a, k) => { if (a === '-s' || (a.length > 4 && '--source'.startsWith(a))) val.add(k + 1); });
+        const paths = [...rest.filter((a, k) => (dd < 0 || k < dd) && !a.startsWith('-') && !val.has(k)), ...after];
+        if (dirtyPaths(paths)) hit('discard-changes', 'deny',
+          '`restore` overwrites uncommitted changes in those files.', 'Commit or `git stash` first.');
         break;
       }
       case 'stash':
@@ -593,9 +606,11 @@ function makeGuard(cwd) {
         if (s && s.trim()) hit('discard-changes', 'deny', `that worktree has uncommitted or untracked files; \`worktree remove --force\` deletes them.`, 'Commit or move the work first, then remove it without --force.');
         break;
       }
-      case 'rebase':
+      case 'rebase': {
+        const cur = branch(dir);
         if (isProt(cur)) hit('history-rewrite', 'deny', `rebasing ${cur} rewrites shared history.`, 'Rebase your feature branch instead.');
         break;
+      }
       case 'filter-branch':
       case 'filter-repo':
         hit('history-rewrite', 'deny', 'rewriting history breaks everyone who cloned the repo.', 'Ask the user; do it on a fresh clone, never on the shared main.');
@@ -778,7 +793,8 @@ function makeGuard(cwd) {
     why: `${what} changes the nine-lives guard config. Approve only if the user asked for exactly this change in chat.`,
     fix: 'Read the change in this prompt. If you did not ask for it, deny it.' });
   const CFG_NAMES = ['nine-lives.json', '.nine-lives.json'];
-  const READONLY = new Set(['cat', 'ls', 'head', 'tail', 'wc', 'stat', 'file', 'less', 'more', 'grep', 'egrep', 'fgrep', 'rg', 'diff', 'jq', 'test', '[']);
+  const READONLY = new Set(['cat', 'ls', 'head', 'tail', 'wc', 'stat', 'file', 'less', 'more', 'grep', 'egrep', 'fgrep', 'rg', 'diff', 'jq', 'test', '[',
+    'echo', 'pwd', 'cd']);
   function checkConfigFile(p) { // Edit / Write tools
     if (typeof p !== 'string' || !p) return;
     const abs = path.resolve(cwd, p);
@@ -790,23 +806,54 @@ function makeGuard(cwd) {
     const norm = src.replace(/['"\\]/g, '');
     const { segs, subs } = split(stripHeredocs(src));
     const toks = norm.split(/[\s;|&<>()]+/).filter(Boolean); // raw words, redirect targets included
-    const globHit = toks.some((w) => /[*?[]/.test(w) && (() => {
-      try { const re = new RegExp('^' + globRe(w.split('/').pop(), false) + '$', 'i'); return CFG_NAMES.some((n) => re.test(n)); } catch (e) { return false; }
-    })());
+    // A glob counts when it can reach a config file. Shell globs skip dot names unless the pattern starts with "."
+    // (or dotglob is on), and nine-lives.json only counts inside a .claude folder: so `count(*)` or "./.git/*" is fine.
+    const dotOk = /dotglob|GLOBIGNORE/.test(norm);
+    const cdAny = toks.some((w) => /^(cd|pushd|popd)$/.test(w)); // the folder a bare glob expands in is then unknown
+    const isDotClaude = (d) => path.basename(real(path.resolve(cwd, d.replace(/^~(?=\/|$)/, os.homedir())))).toLowerCase() === '.claude';
+    const globCan = (g, names) => {
+      try { const re = new RegExp('^' + globRe(g.replace(/\[[^\]]*\]/g, '?'), false) + '$', 'i'); return names.some((n) => re.test(n) && (n[0] !== '.' || g[0] === '.' || dotOk)); } catch (e) { return true; }
+    };
+    const globHit = toks.some((w0) => {
+      if (!/[*?[{]/.test(w0)) return false;
+      const w = w0.replace(/\{[^{}]*\}/g, '*'); // brace lists could spell any name
+      const k = w.lastIndexOf('/'); const dir = k < 0 ? '' : path.posix.normalize(w.slice(0, k) || '/'); const name = w.slice(k + 1);
+      if (globCan(name, ['.nine-lives.json', '.claude'])) return true;
+      if (!globCan(name, ['nine-lives.json'])) return false;
+      if (!dir || dir === '.') return cdAny || isDotClaude('.');
+      const last = path.basename(dir);
+      if (/[$`]/.test(dir)) return true;
+      if (/[*?[]/.test(last)) return globCan(last, ['.claude']);
+      return last.toLowerCase() === '.claude' || isDotClaude(dir);
+    });
     const dirHit = toks.some((w) => path.basename(w) === '.claude');
     // "lives" + "json" in any order also catches names built from pieces (${a}e-lives.json, nin{e}-lives.json, $(echo ne)-lives.json)
     const named = (/lives/i.test(norm) && /json/i.test(norm)) || globHit || dirHit || (norm.includes('.claude') && /[$`{]/.test(norm));
     const forget = /guard\.js\W+config\W+forget/.test(norm);
     if (!named && !forget) return;
-    const first = (s) => { const w = s.slice(); while (w.length && /^[A-Za-z_]\w*=/.test(w[0])) w.shift(); return w.length ? path.basename(w[0]) : ''; };
+    // read-only shapes: no VAR=x prefix (GIT_PAGER=sh git show runs a program), plain ASCII (no look-alike spaces)
     const GITREAD = ['diff', 'log', 'show', 'status', 'blame'];
-    const roSeg = (s) => READONLY.has(first(s)) || (first(s) === 'git' && s.some((w) => GITREAD.includes(w)) && !s.some((w) => w.startsWith('--output')));
+    const BRANCH_RO = ['--show-current', '--list', '-a', '-r', '-v', '-vv', '--all', '--remotes'];
+    const gitRo = (s) => {
+      let i = 1;
+      while (s[i] === '-C' || s[i] === '--no-pager') i += s[i] === '-C' ? 2 : 1; // never -c, --exec-path, --git-dir
+      const sub = s[i]; const rest = s.slice(i + 1);
+      if (rest.some((a) => /^--o/.test(a))) return false; // --output and its abbreviations write a file
+      return GITREAD.includes(sub) || (sub === 'branch' && rest.every((a) => BRANCH_RO.includes(a)));
+    };
+    // gh: these verbs only print; --web hands the URL to a browser program
+    const ghRo = (s) => (/^(pr|issue)$/.test(s[1]) ? /^(view|list|checks|status|diff)$/.test(s[2] || '') : s[1] === 'repo' && s[2] === 'view')
+      && !s.some((a) => a === '--web' || /^-[a-zA-Z]*w/.test(a));
+    const roSeg = (s) => {
+      const cmd = path.basename(s[0]);
+      return READONLY.has(cmd) || (s[0] === 'git' && gitRo(s)) || (s[0] === 'gh' && ghRo(s));
+    };
     const noOut = src.replace(/\d*>&\d+|\d*>\s*\/dev\/null/g, ''); // 2>&1 and >/dev/null write nothing
-    const readOnly = !forget && !noOut.includes('>') && !subs.length && segs.every(roSeg);
+    const readOnly = !forget && /^[\t\n\x20-\x7e]*$/.test(src) && !noOut.includes('>') && !subs.length && segs.every(roSeg);
     if (!readOnly) askConfig('This command');
   }
 
-  return { hits, hit, analyzeString, isSecretPath, cfg, checkConfigFile, checkConfigCommand, checkObfuscated };
+  return { hits, hit, analyzeString, isSecretPath, cfg, root, checkConfigFile, checkConfigCommand, checkObfuscated };
 }
 
 // ---------- output ----------
@@ -828,10 +875,11 @@ function unseenWarns(warns, sessionId) {
   const f = path.join(os.tmpdir(), 'nine-lives-warned-' + sid + '.json');
   let seen = [];
   try { const d = JSON.parse(fs.readFileSync(f, 'utf8')); if (Array.isArray(d)) seen = d; } catch (e) { /* none yet or corrupt */ }
-  // outbound always speaks: each upload can go to a different host
-  const fresh = warns.filter((h) => h.id === 'outbound' || !seen.includes(h.id));
-  const ids = fresh.map((h) => h.id).filter((id) => id !== 'outbound' && !seen.includes(id));
-  if (ids.length) try { fs.writeFileSync(f, JSON.stringify([...seen, ...new Set(ids)])); } catch (e) { /* ignore */ }
+  // outbound speaks once per command name + host (its text names both): each upload can go to a different host
+  const key = (h) => (h.id === 'outbound' ? 'outbound ' + h.why : h.id);
+  const fresh = warns.filter((h) => !seen.includes(key(h)));
+  const ids = [...new Set(fresh.map(key))];
+  if (ids.length) try { fs.writeFileSync(f, JSON.stringify([...seen, ...ids])); } catch (e) { /* ignore */ }
   return fresh;
 }
 
@@ -844,15 +892,16 @@ function emit(hits, warnings, sessionId, unattended) {
   const pre = warnings.length ? warnings.join('\n') + '\n\n' : '';
   const out = (o) => process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...o } }));
   const next = (h) => (h.level === 'block'
-    ? 'Next: tell the user in one sentence why this is risky, then ask: "Allow this once, always for this project, or keep blocking?" Change no config without their yes in chat (see the nine-lives skill, "When the user says it\'s fine").'
-    : 'Approve this prompt to allow it once. To remember it, say "always allow this for this project" in chat.');
+    ? 'Next: tell the user why in one sentence and ask: "Allow this once, always for this project, or keep blocking?" No config change without their yes.'
+    : 'Approve to allow once; say "always allow this for this project" to remember it.');
+  // unattended: nobody can approve or change the config, so only the reason and the safe alternative are useful
   const msg = (h) => (h.id === 'config-edit' ? `nine-lives [config-edit]: ${h.why}\n${h.fix}\nThis check cannot be switched off.`
-    : `nine-lives [${h.id}]: ${h.why}\nInstead: ${h.fix}\n${unattended && h.level === 'ask' ? '' : next(h) + '\n'}${offLine(h)}`);
-  if (blocks.length) return out({ permissionDecision: 'deny', permissionDecisionReason: pre + blocks.map(msg).join('\n\n') });
+    : `nine-lives [${h.id}]: ${h.why}\nInstead: ${h.fix}${unattended ? '' : `\n${next(h)}\n${offLine(h)}`}`);
+  if (blocks.length) return out({ permissionDecision: 'deny', permissionDecisionReason: pre + blocks.map(msg).join('\n\n') + (unattended ? '\n\n' + UNATTENDED_LINE : '') });
   if (asks.length && unattended) return out({ permissionDecision: 'deny', permissionDecisionReason: pre + asks.map(msg).join('\n\n') + '\n\n' + UNATTENDED_LINE });
   if (asks.length) return out({ permissionDecision: 'ask', permissionDecisionReason: pre + asks.map(msg).join('\n\n') });
   // warn: no permissionDecision, so the normal permission flow is untouched; Claude gets the note as context
-  const ctx = pre + warns.map((h) => `nine-lives [${h.id}] (warning, the command still runs): ${h.why} Safer: ${h.fix} Silence: {"rules":{"${h.id}":"off"}}`).join('\n');
+  const ctx = pre + warns.map((h) => `nine-lives [${h.id}] (warning only): ${h.why} Safer: ${h.fix}`).join('\n');
   if (ctx.trim()) return out({ additionalContext: ctx.trim() });
 }
 
@@ -1021,6 +1070,34 @@ function postToolUse(input) {
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: ctx } }));
 }
 
+// ---------- doctor: sessions that started before this copy was installed ----------
+// Claude Code loads plugin hooks when a session starts, so an older session runs an older guard or none.
+// The file's ctime is when this copy was written here (a copy cannot keep an old ctime).
+function staleSessions() { // -> { version, since, stale: [{ pid, start }], n }
+  let version = '?';
+  try { version = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '.claude-plugin', 'plugin.json'), 'utf8')).version; } catch (e) { /* keep ? */ }
+  const since = fs.statSync(__filename).ctimeMs;
+  let out = '';
+  try { out = cp.execFileSync('ps', ['-A', '-o', 'pid=,lstart=,comm='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, LC_ALL: 'C' } }); } catch (e) { /* no ps */ }
+  const all = out.split('\n').map((l) => /^\s*(\d+)\s+(\w+ +\w+ +\d+ +[\d:]+ +\d+)\s+(.+)$/.exec(l))
+    .filter((m) => m && path.basename(m[3].trim()) === 'claude').map((m) => ({ pid: m[1], start: new Date(m[2]) }));
+  return { version, since, n: all.length, stale: all.filter((p) => p.start.getTime() < since - 1000) };
+}
+function doctor() {
+  const s = staleSessions();
+  const head = `nine-lives ${s.version}, installed ${new Date(s.since).toLocaleString()}.`;
+  if (!s.stale.length) return `${head} All ${s.n} running claude sessions started after that and run this guard.`;
+  return `${head} ${s.stale.length} of ${s.n} claude sessions started before it and run an older guard or none: `
+    + s.stale.map((p) => `pid ${p.pid} (since ${p.start.toLocaleString()})`).join(', ') + '. Restart them to guard them.';
+}
+// SessionStart: says nothing unless older sessions run; then the user sees it once per new session
+function sessionStart() {
+  const s = staleSessions();
+  if (!s.stale.length) return;
+  const m = `nine-lives: ${s.stale.length} other claude session(s) started before nine-lives ${s.version} was installed and run an older guard or none (pid ${s.stale.map((p) => p.pid).join(', ')}). Restart them.`;
+  process.stdout.write(JSON.stringify({ systemMessage: m, hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: m } }));
+}
+
 // ---------- /nine-lives ----------
 function showConfig(cfg, root) {
   const L = [`nine-lives: active configuration for ${root}`, ''];
@@ -1084,6 +1161,8 @@ function main() {
     process.stdout.write(showStats(process.argv[mode === 'stats' ? 3 : 4]) + '\n');
     return;
   }
+  if (mode === 'doctor' || (mode === 'config' && process.argv[3] === 'doctor')) { process.stdout.write(doctor() + '\n'); return; }
+  if (mode === 'session') { sessionStart(); return; }
   if (mode === 'config') { // the /nine-lives command: config | config why <rule>
     const cwd = process.env.CLAUDE_PROJECT_DIR || process.cwd();
     const root = projectRoot(cwd);
@@ -1124,7 +1203,7 @@ function main() {
     const p = [ti.file_path, ti.notebook_path, ti.path, ti.glob].find((x) => typeof x === 'string');
     logHits(g.hits, input.tool_name, cwd, typeof ti.command === 'string' ? ti.command : p && path.basename(p), unattended);
   }
-  emit(g.hits, freshWarnings(g.cfg.warnings, projectRoot(cwd)), g.cfg.warnOnce.v && input.session_id, unattended);
+  emit(g.hits, freshWarnings(g.cfg.warnings, g.root), g.cfg.warnOnce.v && input.session_id, unattended);
 }
 
 module.exports = { findInjections };

@@ -1,6 +1,6 @@
 ---
-description: Show the active nine-lives rules, remembered allowances and where each setting comes from. "/nine-lives why <rule>" explains one rule. "/nine-lives forget <rule or pattern>" restores the default. "/nine-lives stats [days]" counts denies, asks and warnings per rule.
-argument-hint: "[why <rule> | forget <rule or exact pattern> [--user] | stats [days]]"
+description: Show the active nine-lives rules, remembered allowances and where each setting comes from. "/nine-lives why <rule>" explains one rule. "/nine-lives forget <rule or pattern>" restores the default. "/nine-lives stats [days]" counts denies, asks and warnings per rule. "/nine-lives doctor" lists claude sessions that started before this install and run an older guard or none.
+argument-hint: "[why <rule> | forget <rule or exact pattern> [--user] | stats [days] | doctor]"
 allowed-tools: Bash(node:*)
 ---
 
