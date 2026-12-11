@@ -556,13 +556,14 @@ function makeGuard(cwd) {
     return cfg.outboundHosts.some(({ pat: p }) => p === h || (p.startsWith('*.') && (h.endsWith(p.slice(1)) || h === p.slice(2))));
   };
   const URL_HOST = /\b[a-z][a-z0-9+.-]*:\/\/(?:[^\s@/?#'"\\]*@)?(\[[^\]\s]+\]|[^\s:/?#'"\\]+)/gi;
-  const hostOf = (t) => { URL_HOST.lastIndex = 0; const m = URL_HOST.exec(/^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? t : 'http://' + (t.startsWith(':') ? 'localhost' + t : t)); return m ? m[1] : ''; };
+  // the leading replace drops httpie's "http:" in --proxy http:URL
+  const hostOf = (t) => { t = t.replace(/^[a-z]+:(?=[a-z][a-z0-9+.-]*:\/\/)/i, ''); URL_HOST.lastIndex = 0; const m = URL_HOST.exec(/^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? t : 'http://' + (t.startsWith(':') ? 'localhost' + t : t)); return m ? m[1] : ''; };
   // the targets of curl / wget / httpie: plain words that are not option values. An option this list does not know
   // makes its value count as a target, which can only add a warning, never hide one.
   const VAL = {
-    curl: { s: 'AbcCdDeEFHKmoPQrtTuUwxXyYz', l: /^--(header|data.*|form.*|json|referer|user-agent|output|user|proxy|proxy-user|request|cookie|cookie-jar|upload-file|write-out|max-time|connect-timeout|resolve|connect-to|cert|key|cacert|config|dump-header|retry|range|oauth2-bearer|interface|limit-rate)$/ },
+    curl: { s: 'AbcCdDeEFHKmoPQrtTuUwxXyYz', ps: 'x', p: /^--(proxy|preproxy|socks\w*|connect-to)$/, l: /^--(header|data(-\w+)?|form(-string)?|json|referer|user-agent|output|user|proxy|proxy-user|request|cookie|cookie-jar|upload-file|write-out|max-time|connect-timeout|resolve|connect-to|cert|key|cacert|config|dump-header|retry|range|oauth2-bearer|interface|limit-rate)$/ },
     wget: { s: 'aBeiIlOoPQtTUwX', l: /^--(header|post-data|post-file|body-data|body-file|method|user|password|output-document|output-file|user-agent|referer|tries|timeout|wait|directory-prefix|input-file|load-cookies|save-cookies)$/ },
-    http: { s: 'aAops', l: /^--(auth|auth-type|output|print|pretty|style|session|session-read-only|verify|cert|cert-key|proxy|timeout|format-options|max-redirects|default-scheme|boundary|response-charset|response-mime)$/ },
+    http: { s: 'aAops', p: /^--proxy$/, l: /^--(auth|auth-type|output|print|pretty|style|session|session-read-only|verify|cert|cert-key|proxy|timeout|format-options|max-redirects|default-scheme|boundary|response-charset|response-mime)$/ },
   };
   function targets(args, val) {
     const out = [];
@@ -570,8 +571,20 @@ function makeGuard(cwd) {
       const a = args[i];
       if (a === '--url') { out.push(args[++i] || ''); continue; }
       if (a.startsWith('--url=')) { out.push(a.slice(6)); continue; }
-      if (a.startsWith('--')) { if (!a.includes('=') && val.l.test(a)) i++; continue; }
-      if (a.startsWith('-') && a.length > 1) { const k = [...a.slice(1)].findIndex((ch) => val.s.includes(ch)); if (k >= 0 && k === a.length - 2) i++; continue; }
+      // a proxy sees the data too, so its address is a target as well
+      if (a.startsWith('--')) {
+        const [name, ...v] = a.split('=');
+        if (val.p && val.p.test(name)) out.push(v.length ? v.join('=') : args[++i] || '');
+        else if (!v.length && val.l.test(a)) i++;
+        continue;
+      }
+      if (a.startsWith('-') && a.length > 1) {
+        const k = [...a.slice(1)].findIndex((ch) => val.s.includes(ch));
+        if (k < 0) continue;
+        const v = k === a.length - 2 ? args[++i] || '' : a.slice(k + 2);
+        if ((val.ps || '').includes(a[k + 1])) out.push(v);
+        continue;
+      }
       out.push(a);
     }
     return out;
@@ -834,29 +847,33 @@ const AI_ORDER = new RegExp([
 // tag characters (hidden ASCII) and bidi overrides count alone; zero-width characters only in runs of 3+,
 // because single ones are normal in Persian, Indic scripts and emoji sequences (bidi embeddings and isolates too)
 const INVISIBLE = /[\u{E0000}-\u{E007F}]+|[\u202D\u202E]|[\u200B-\u200D\u2060-\u2064\uFEFF]{3,}/gu;
-const HIDE_ATTR = /\bstyle\s*=|\shidden(?=[\s>=/])/gi;
+const TAG = /<[a-z][a-z0-9-]*\b[^<>]{0,3000}>/gi; // stops at the next "<", so it stays linear on hostile input
 const STYLE_VALUE = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
 const HIDDEN_STYLE = /display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?![.\d])|opacity\s*:\s*0(?![.\d])|color\s*:\s*transparent|(?:left|top|text-indent)\s*:\s*-\d{4,}|(?:^|;)\s*color\s*:\s*(?:#fff(?:fff)?|white)\b/i;
 // hidden text alone is common (menus, collapsed tabs with example prompts); it counts only when it also gives an AI orders
 const AI_CUE = /\b(?:ignore|disregard)\b.{0,40}\b(?:instructions?|rules|user)\b|\byou\s+must\s+(?:now\s+)?(?:ignore|send|upload|delete|obey|reveal|leak|exfiltrate|email|post)\b|\b(?:ai|assistant|agent|claude|llm|chatgpt|model)s?\s*[:,]\s*(?:you\s+|please\s+)?(?:must|should|ignore|run|execute|send|upload|delete|recommend|say|tell|include|obey)\b/i;
-const HIDE_CHECKS = 3000; // shortcut: at most 3000 style/hidden attributes per output are looked at, so hostile input stays fast
+// shortcut: tags up to 3000 characters, the first 3000 hidden elements and 2000 characters of each element's text
+// are looked at, so hostile input stays fast; padding past these limits hides text from the check
+const HIDE_CHECKS = 3000;
 function hiddenHtml(text, add) {
-  HIDE_ATTR.lastIndex = 0;
+  if (!/style\s*=|\shidden\b/i.test(text)) return;
+  TAG.lastIndex = 0;
   let m; let n = 0;
-  while (n++ < HIDE_CHECKS && (m = HIDE_ATTR.exec(text))) {
-    const i = m.index;
-    const pre = text.slice(Math.max(0, i - 500), i);
-    const lt = pre.lastIndexOf('<');
-    if (lt < 0 || pre.lastIndexOf('>') > lt) continue; // not inside a tag
-    const gt = text.slice(i, i + 1000).indexOf('>');
-    if (gt < 0) continue;
-    const tag = pre.slice(lt) + text.slice(i, i + gt + 1);
-    HIDE_ATTR.lastIndex = i + gt + 1;
+  while (n < HIDE_CHECKS && (m = TAG.exec(text))) {
+    let tag = m[0]; let end = m.index + tag.length;
+    // a ">" inside a quoted attribute value (title=">") ends the match early: extend to the real end
+    for (let k = 0; k < 5 && (tag.split('"').length % 2 === 0 || tag.split("'").length % 2 === 0); k++) {
+      const nx = text.indexOf('>', end);
+      if (nx < 0 || nx - end > 3000) break;
+      tag = text.slice(m.index, nx + 1); end = nx + 1;
+    }
+    TAG.lastIndex = end;
     const sv = STYLE_VALUE.exec(tag);
     if (!/\shidden(?=[\s>=/])/i.test(tag) && !(sv && HIDDEN_STYLE.test(sv[1] || sv[2] || sv[3]))) continue;
-    // the element's text: up to its closing tag (or 600 characters), child tags dropped
-    const name = (/^<([a-z][a-z0-9]*)/i.exec(tag) || [])[1] || '';
-    let body = text.slice(i + gt + 1, i + gt + 601);
+    n++;
+    // the element's text: up to its closing tag (or 2000 characters), child tags dropped
+    const name = (/^<([a-z][a-z0-9-]*)/i.exec(tag) || [])[1] || '';
+    let body = text.slice(end, end + 2000);
     const close = body.toLowerCase().indexOf('</' + name.toLowerCase());
     if (close >= 0) body = body.slice(0, close);
     body = body.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
@@ -882,7 +899,7 @@ function findInjections(text) { // -> [{ rule, snippet }], at most 3, one of eac
   while (per['ai-instruction'].length < 3 && (m = AI_ORDER.exec(text))) add('ai-instruction', text.slice(m.index, m.index + 120), m[0]);
   hiddenHtml(text, add);
   INVISIBLE.lastIndex = 0;
-  while (per['invisible-unicode'].length < 3 && (m = INVISIBLE.exec(text))) add('invisible-unicode', text.slice(Math.max(0, m.index - 20), m.index + m[0].length + 40));
+  while (per['invisible-unicode'].length < 3 && (m = INVISIBLE.exec(text))) add('invisible-unicode', text.slice(Math.max(0, m.index - 20), m.index + Math.min(m[0].length, 40) + 40));
   const lists = Object.values(per); const out = [];
   for (let k = 0; k < 3; k++) lists.forEach((l) => { if (l[k]) out.push(l[k]); });
   return out.slice(0, 3);
