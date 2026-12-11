@@ -846,9 +846,9 @@ function makeGuard(cwd) {
     // to one (a file named "-exec" in the folder would do it)
     const FIND_ACT = ['-exec', '-execdir', '-ok', '-okdir', '-delete', '-fprint', '-fprint0', '-fprintf', '-fls'];
     const findRo = (s) => !s.some((a) => FIND_ACT.includes(a) || (/[*?[]/.test(a) && globCan(a, FIND_ACT)));
+    // exact names: ./echo or ./cat could be a planted script
     const roSeg = (s) => {
-      const cmd = path.basename(s[0]);
-      return READONLY.has(cmd) || (s[0] === 'git' && gitRo(s)) || (s[0] === 'gh' && ghRo(s)) || (s[0] === 'find' && findRo(s));
+      return READONLY.has(s[0]) || (s[0] === 'git' && gitRo(s)) || (s[0] === 'gh' && ghRo(s)) || (s[0] === 'find' && findRo(s));
     };
     // 2>&1 and >/dev/null write nothing; ">&2/x" is a file, so the fd number must end there
     const noOut = src.replace(/\d*>&\d+(?=$|[\s;|&)])|\d*>\s*\/dev\/null(?=$|[\s;|&)])/g, '');
