@@ -403,11 +403,10 @@ function makeGuard(cwd) {
     const abs = real(path.resolve(cwdNow, p));
     const inside = abs.startsWith(root + path.sep);
     const isGit = abs === path.join(root, '.git') || abs.startsWith(path.join(root, '.git') + path.sep);
-    // a bare glob right under a temp folder (/tmp/*, /tmp/.*) hits everyone's files there, tmux and ssh sockets
-    // included; one with a name prefix (/tmp/claude-*) stays allowed
-    const wide = (b) => /[*?[{]/.test(b) && !/^[^*?[{]{2,}/.test(b.replace(/^\.+/, ''));
-    const inTmp = TMPS.some((tmp) => !root.startsWith(tmp + path.sep) && abs.startsWith(tmp + path.sep)
-      && !(path.dirname(abs) === tmp && wide(path.basename(abs))));
+    // a glob in the first folder under a temp dir (/tmp/*, /tmp/tmux-*, /tmp/*/x) can hit other programs' files,
+    // tmux and ssh sockets included; only Claude's own (/tmp/claude-*) may be matched that way
+    const wide = (tmp) => { const f = abs.slice(tmp.length + 1).split(path.sep)[0]; return /[*?[{]/.test(f) && !/^claude-[^*?[{]*\*?$/.test(f); };
+    const inTmp = TMPS.some((tmp) => !root.startsWith(tmp + path.sep) && abs.startsWith(tmp + path.sep) && !wide(tmp));
     return abs === root || isGit || !(inside || inTmp) ? 'out' : '';
   }
   function recursiveDelete(t, cwdNow, what, rootOk) {
@@ -818,24 +817,13 @@ function makeGuard(cwd) {
     // `count(*)`: unquoted it is a bash syntax error, quoted it is plain text, and as a find/rsync pattern it only
     // matches names that start with "count(". So it never reaches a config file (it made sqlite3/python asks).
     const toks = norm.replace(/(\w)\(\s*\*\s*\)/g, '$1()').split(/[\s;|&<>()]+/).filter(Boolean); // raw words, redirect targets included
-    // A glob that can match a config name counts, as a shell glob or as a find -name / rsync pattern (no dot-file rule:
-    // dotglob can be switched on in ways the text does not show). Narrowed only for a glob under a literal folder that
-    // is not .claude ("./.git/*", "src/*.json"): a relative folder counts too when the command could change folder.
-    const moves = /[$`]/.test(norm) || toks.some((w) => /^(cd|pushd|popd)$/.test(w));
-    const isDotClaude = (d) => path.basename(real(path.resolve(cwd, d.replace(/^~(?=\/|$)/, os.homedir())))).toLowerCase() === '.claude';
+    // A glob that can match a config name counts, wherever it points: as a shell glob or as a find -name / rsync
+    // pattern, and its folder can be a symlink made earlier in the same command (no folder-based exemption).
     const globCan = (g, names) => {
       try { const re = new RegExp('^' + globRe(g.replace(/\[[^\]]*\]/g, '?'), false) + '$', 'i'); return names.some((n) => re.test(n)); } catch (e) { return true; }
     };
-    const globHit = toks.some((w) => {
-      if (!/[*?[]/.test(w)) return false; // braces alone ({} in find -exec, JSON) are not a glob, as before
-      // with a glob, brace lists could spell any name: as a name they count like "*", in the folder part they always count
-      if (!globCan(w.replace(/\{[^{}]*\}/g, '*').split('/').pop(), [...CFG_NAMES, '.claude'])) return false;
-      const k = w.lastIndexOf('/');
-      if (k < 0 || /[*?[{$`]/.test(w.slice(0, k))) return true;
-      const dir = path.posix.normalize(w.slice(0, k) || '/');
-      if (dir === '.' || (!path.isAbsolute(dir) && !dir.startsWith('~') && moves)) return true;
-      return path.basename(dir).toLowerCase() === '.claude' || isDotClaude(dir);
-    });
+    // braces alone ({} in find -exec, JSON) are not a glob, as before; with a glob, a brace list counts like "*"
+    const globHit = toks.some((w) => /[*?[]/.test(w) && globCan(w.replace(/\{[^{}]*\}/g, '*').split('/').pop(), [...CFG_NAMES, '.claude']));
     const dirHit = toks.some((w) => path.basename(w) === '.claude');
     // "lives" + "json" in any order also catches names built from pieces (${a}e-lives.json, nin{e}-lives.json, $(echo ne)-lives.json)
     const named = (/lives/i.test(norm) && /json/i.test(norm)) || globHit || dirHit || (norm.includes('.claude') && /[$`{]/.test(norm));
@@ -854,9 +842,11 @@ function makeGuard(cwd) {
     // gh: these verbs only print; --web hands the URL to a browser program
     const ghRo = (s) => (/^(pr|issue)$/.test(s[1]) ? /^(view|list|checks|status|diff)$/.test(s[2] || '') : s[1] === 'repo' && s[2] === 'view')
       && !s.some((a) => a === '--web' || /^-[a-zA-Z]*w/.test(a));
+    // find only lists unless it has an action that runs, deletes or writes
+    const findRo = (s) => !s.some((a) => /^-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$/.test(a));
     const roSeg = (s) => {
       const cmd = path.basename(s[0]);
-      return READONLY.has(cmd) || (s[0] === 'git' && gitRo(s)) || (s[0] === 'gh' && ghRo(s));
+      return READONLY.has(cmd) || (s[0] === 'git' && gitRo(s)) || (s[0] === 'gh' && ghRo(s)) || (s[0] === 'find' && findRo(s));
     };
     const noOut = src.replace(/\d*>&\d+|\d*>\s*\/dev\/null/g, ''); // 2>&1 and >/dev/null write nothing
     const readOnly = !forget && /^[\t\n\x20-\x7e]*$/.test(src) && !noOut.includes('>') && !subs.length && segs.every(roSeg);

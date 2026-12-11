@@ -329,8 +329,8 @@ check('rm -rf under /tmp allowed for a project outside /tmp',
 const TD = path.join(tmp, 'own-tmpdir'); fs.mkdirSync(TD, { recursive: true });
 const rmo = (cmd) => run('bash', { tool_name: 'Bash', tool_input: { command: cmd } }, outside, { CLAUDE_PROJECT_DIR: outside, TMPDIR: TD }).d;
 ['rm -rf /tmp/claude-1000/job-x', 'rm -r /tmp/sa-scratch', 'rm -rf $TMPDIR/x', 'rm -rf ${TMPDIR}/x', `rm -rf ${TD}/x`].forEach((cmd) => check(`temp dir delete allowed: ${cmd}`, rmo(cmd) === 'allow', rmo(cmd)));
-check('temp dir glob with a name prefix allowed: rm -rf /tmp/claude-*', rmo('rm -rf /tmp/claude-*') === 'allow');
-['rm -rf /tmp', 'rm -rf $TMPDIR', 'rm -rf $TMPDIRX/a', 'rm -rf /tmp/../etc', 'rm -rf /var/tmpx', 'rm -rf /tmp/*', 'rm -rf /tmp/.*', 'rm -rf $TMPDIR/*', 'rm -rf /tmp/?*'].forEach((cmd) => check(`temp dir itself / lookalikes still blocked: ${cmd}`, rmo(cmd) === 'deny', rmo(cmd)));
+check('temp dir glob of Claude\'s own folders allowed: rm -rf /tmp/claude-*', rmo('rm -rf /tmp/claude-*') === 'allow' && rmo('rm -rf /tmp/claude-1000/job-*') === 'allow');
+['rm -rf /tmp/tmux-*', 'rm -rf /tmp/sy*', 'rm -rf /tmp/*/x', 'rm -rf /tmp/.X11-*', 'rm -rf /tmp/claude-*/../*', 'rm -rf /tmp','rm -rf $TMPDIR', 'rm -rf $TMPDIRX/a', 'rm -rf /tmp/../etc', 'rm -rf /var/tmpx', 'rm -rf /tmp/*', 'rm -rf /tmp/.*', 'rm -rf $TMPDIR/*', 'rm -rf /tmp/?*'].forEach((cmd) => check(`temp dir itself / lookalikes still blocked: ${cmd}`, rmo(cmd) === 'deny', rmo(cmd)));
 
 // Off switches
 check('NINE_LIVES_OFF=force-push allows -f', run('bash', { tool_name: 'Bash', tool_input: { command: 'git push -f origin feature-x' } }, R.feat, { NINE_LIVES_OFF: 'force-push' }).d === 'allow');
@@ -568,7 +568,10 @@ const STILL_ASK = ['GIT_PAGER="cp /tmp/x .claude/nine-lives.json" git show', 'gi
 STILL_ASK.forEach((cmd) => { const r = cc(cmd); check(`config-edit still asks: ${cmd}`, r.d === 'ask' && r.reason.includes('config-edit'), r.d); });
 const inDot = run('bash', { tool_name: 'Bash', tool_input: { command: 'cp /tmp/x *' } }, path.join(R.feat, '.claude'), { NINE_LIVES_PRESET: '', NINE_LIVES_OFF: 'all' });
 check('config-edit: bare * asks when the cwd is a .claude folder', inDot.d === 'ask', inDot.d);
-check('config-edit: a glob under a literal folder that is not .claude does not ask', cc('cp /tmp/x src/*').d === 'allow' && cc('cp /tmp/x ./.git/*').d === 'allow');
+check('config-edit: listing globs pass, writing through any glob asks', cc('find . -name a -not -path "./.git/*"').d === 'allow' && cc('ls src/*').d === 'allow'
+  && cc('cp /tmp/x src/*').d === 'ask' && cc('find . -not -path "./.git/*" -exec cp /tmp/x {} ;').d === 'ask' && cc('find . -name "*" -delete').d === 'ask');
+// second review (12 Dec): a symlink made in the same command, with .claude hidden in a brace list
+['ln -s ~/.{claude,zz}; echo x | tee ~/.zz/nine-lives.js?n', 'ln -s ./.{claude,zz}; tee ./.zz/nine-lives.js?n < /tmp/x'].forEach((cmd) => check(`config-edit still asks: ${cmd}`, cc(cmd).d === 'ask'));
 // known false positive, same as main: a repo path with "nine-lives" plus any "json" asks. Tracked in nine-lives#7.
 check('repo path + json still asks (nine-lives#7)', cc('git -C /x/nine-lives/repo add package.json README.md').d === 'ask');
 clear();
