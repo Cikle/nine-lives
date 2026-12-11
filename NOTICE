@@ -1,0 +1,7 @@
+nine-lives
+MIT licence, see LICENSE.
+
+The families of destructive commands checked by the disk-wipe, data-delete, infra-delete,
+delete-outside and obfuscated rules (and the stash / worktree / BFG additions) follow the list in
+gstack's /careful skill by Garry Tan (https://github.com/garrytan/gstack, MIT licence,
+Copyright (c) 2026 Garry Tan). No gstack code is included; the checks are written from scratch.
