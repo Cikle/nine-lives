@@ -403,7 +403,11 @@ function makeGuard(cwd) {
     const abs = real(path.resolve(cwdNow, p));
     const inside = abs.startsWith(root + path.sep);
     const isGit = abs === path.join(root, '.git') || abs.startsWith(path.join(root, '.git') + path.sep);
-    const inTmp = TMPS.some((tmp) => !root.startsWith(tmp + path.sep) && abs.startsWith(tmp + path.sep));
+    // a bare glob right under a temp folder (/tmp/*, /tmp/.*) hits everyone's files there, tmux and ssh sockets
+    // included; one with a name prefix (/tmp/claude-*) stays allowed
+    const wide = (b) => /[*?[{]/.test(b) && !/^[^*?[{]{2,}/.test(b.replace(/^\.+/, ''));
+    const inTmp = TMPS.some((tmp) => !root.startsWith(tmp + path.sep) && abs.startsWith(tmp + path.sep)
+      && !(path.dirname(abs) === tmp && wide(path.basename(abs))));
     return abs === root || isGit || !(inside || inTmp) ? 'out' : '';
   }
   function recursiveDelete(t, cwdNow, what, rootOk) {
@@ -513,8 +517,12 @@ function makeGuard(cwd) {
     const pos = rest.filter((a) => !a.startsWith('-'));
     const after = dd < 0 ? [] : rest.slice(dd + 1);
     const isProt = (b) => !!b && PROTECTED.includes(b);
-    // dirty named paths (pathspecs relative to dir); "." covers the whole tree as before
-    const dirtyPaths = (ps) => { const s = ps.length && git(dir, ['status', '--porcelain', '--untracked-files=no', '--', ...ps]); return !!(s && s.trim()); };
+    // named paths with changes (pathspecs relative to dir; "." = this folder down). wt: only changes not staged yet,
+    // for a restore from the index, which leaves staged work alone
+    const dirtyPaths = (ps, wt) => {
+      const s = ps.length && git(dir, wt ? ['diff', '--name-only', '--', ...ps] : ['status', '--porcelain', '--untracked-files=no', '--', ...ps]);
+      return !!(s && s.trim());
+    };
 
     switch (sub) {
       case 'push': {
@@ -576,15 +584,16 @@ function makeGuard(cwd) {
         const target = pos[0];
         // without "--": "checkout <file>" and "checkout <tree-ish> <file>..." overwrite files too
         let paths = after;
+        let fromIndex = dd === 0 || (dd > 0 && !pos.some((p) => rest.indexOf(p) < dd)); // "checkout -- f": from the index
         if (sub === 'checkout' && !mk && dd < 0 && target) {
           if (pos.length > 1) paths = pos.slice(1);
-          else if (BROAD.includes(target) || git(dir, ['rev-parse', '--verify', '-q', target + '^{commit}']) === null) paths = pos;
+          else if (BROAD.includes(target) || git(dir, ['rev-parse', '--verify', '-q', target + '^{commit}']) === null) { paths = pos; fromIndex = true; }
         }
         if (mk && target) branches[dir] = target;
         else if (sub === 'switch' && target) branches[dir] = target;
         else if (sub === 'checkout' && target && dd < 0 && pos.length === 1 && !paths.length) branches[dir] = target;
         const force = longs.has('--force') || longs.has('--discard-changes') || hasS('f');
-        if ((force && dirty(dir)) || dirtyPaths(paths)) hit('discard-changes', 'deny',
+        if ((force && dirty(dir)) || (sub === 'checkout' && dirtyPaths(paths, fromIndex))) hit('discard-changes', 'deny',
           'this would overwrite uncommitted changes in your working tree.', 'Commit or `git stash` your work first.');
         break;
       }
@@ -593,7 +602,8 @@ function makeGuard(cwd) {
         const val = new Set(); // the value after -s / --source is a commit, not a path
         rest.forEach((a, k) => { if (a === '-s' || (a.length > 4 && '--source'.startsWith(a))) val.add(k + 1); });
         const paths = [...rest.filter((a, k) => (dd < 0 || k < dd) && !a.startsWith('-') && !val.has(k)), ...after];
-        if (dirtyPaths(paths)) hit('discard-changes', 'deny',
+        // the worktree is restored from the index unless --staged is given too, which overwrites the index as well
+        if (dirtyPaths(paths, !(longs.has('--staged') || hasS('S')))) hit('discard-changes', 'deny',
           '`restore` overwrites uncommitted changes in those files.', 'Commit or `git stash` first.');
         break;
       }
@@ -805,26 +815,26 @@ function makeGuard(cwd) {
   function checkConfigCommand(src) { // Bash: text and glob heuristics, then read-only commands are let through
     const norm = src.replace(/['"\\]/g, '');
     const { segs, subs } = split(stripHeredocs(src));
-    const toks = norm.split(/[\s;|&<>()]+/).filter(Boolean); // raw words, redirect targets included
-    // A glob counts when it can reach a config file. Shell globs skip dot names unless the pattern starts with "."
-    // (or dotglob is on), and nine-lives.json only counts inside a .claude folder: so `count(*)` or "./.git/*" is fine.
-    const dotOk = /dotglob|GLOBIGNORE/.test(norm);
-    const cdAny = toks.some((w) => /^(cd|pushd|popd)$/.test(w)); // the folder a bare glob expands in is then unknown
+    // `count(*)`: unquoted it is a bash syntax error, quoted it is plain text, and as a find/rsync pattern it only
+    // matches names that start with "count(". So it never reaches a config file (it made sqlite3/python asks).
+    const toks = norm.replace(/(\w)\(\s*\*\s*\)/g, '$1()').split(/[\s;|&<>()]+/).filter(Boolean); // raw words, redirect targets included
+    // A glob that can match a config name counts, as a shell glob or as a find -name / rsync pattern (no dot-file rule:
+    // dotglob can be switched on in ways the text does not show). Narrowed only for a glob under a literal folder that
+    // is not .claude ("./.git/*", "src/*.json"): a relative folder counts too when the command could change folder.
+    const moves = /[$`]/.test(norm) || toks.some((w) => /^(cd|pushd|popd)$/.test(w));
     const isDotClaude = (d) => path.basename(real(path.resolve(cwd, d.replace(/^~(?=\/|$)/, os.homedir())))).toLowerCase() === '.claude';
     const globCan = (g, names) => {
-      try { const re = new RegExp('^' + globRe(g.replace(/\[[^\]]*\]/g, '?'), false) + '$', 'i'); return names.some((n) => re.test(n) && (n[0] !== '.' || g[0] === '.' || dotOk)); } catch (e) { return true; }
+      try { const re = new RegExp('^' + globRe(g.replace(/\[[^\]]*\]/g, '?'), false) + '$', 'i'); return names.some((n) => re.test(n)); } catch (e) { return true; }
     };
-    const globHit = toks.some((w0) => {
-      if (!/[*?[{]/.test(w0)) return false;
-      const w = w0.replace(/\{[^{}]*\}/g, '*'); // brace lists could spell any name
-      const k = w.lastIndexOf('/'); const dir = k < 0 ? '' : path.posix.normalize(w.slice(0, k) || '/'); const name = w.slice(k + 1);
-      if (globCan(name, ['.nine-lives.json', '.claude'])) return true;
-      if (!globCan(name, ['nine-lives.json'])) return false;
-      if (!dir || dir === '.') return cdAny || isDotClaude('.');
-      const last = path.basename(dir);
-      if (/[$`]/.test(dir)) return true;
-      if (/[*?[]/.test(last)) return globCan(last, ['.claude']);
-      return last.toLowerCase() === '.claude' || isDotClaude(dir);
+    const globHit = toks.some((w) => {
+      if (!/[*?[]/.test(w)) return false; // braces alone ({} in find -exec, JSON) are not a glob, as before
+      // with a glob, brace lists could spell any name: as a name they count like "*", in the folder part they always count
+      if (!globCan(w.replace(/\{[^{}]*\}/g, '*').split('/').pop(), [...CFG_NAMES, '.claude'])) return false;
+      const k = w.lastIndexOf('/');
+      if (k < 0 || /[*?[{$`]/.test(w.slice(0, k))) return true;
+      const dir = path.posix.normalize(w.slice(0, k) || '/');
+      if (dir === '.' || (!path.isAbsolute(dir) && !dir.startsWith('~') && moves)) return true;
+      return path.basename(dir).toLowerCase() === '.claude' || isDotClaude(dir);
     });
     const dirHit = toks.some((w) => path.basename(w) === '.claude');
     // "lives" + "json" in any order also catches names built from pieces (${a}e-lives.json, nin{e}-lives.json, $(echo ne)-lives.json)
@@ -1072,15 +1082,19 @@ function postToolUse(input) {
 
 // ---------- doctor: sessions that started before this copy was installed ----------
 // Claude Code loads plugin hooks when a session starts, so an older session runs an older guard or none.
-// The file's ctime is when this copy was written here (a copy cannot keep an old ctime).
+// The file's birth time (else ctime) is when this copy was written here; a copy cannot keep an old one.
 function staleSessions() { // -> { version, since, stale: [{ pid, start }], n }
   let version = '?';
   try { version = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '.claude-plugin', 'plugin.json'), 'utf8')).version; } catch (e) { /* keep ? */ }
-  const since = fs.statSync(__filename).ctimeMs;
+  const st = fs.statSync(__filename);
+  const since = st.birthtimeMs || st.ctimeMs;
   let out = '';
-  try { out = cp.execFileSync('ps', ['-A', '-o', 'pid=,lstart=,comm='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, LC_ALL: 'C' } }); } catch (e) { /* no ps */ }
-  const all = out.split('\n').map((l) => /^\s*(\d+)\s+(\w+ +\w+ +\d+ +[\d:]+ +\d+)\s+(.+)$/.exec(l))
-    .filter((m) => m && path.basename(m[3].trim()) === 'claude').map((m) => ({ pid: m[1], start: new Date(m[2]) }));
+  try { out = cp.execFileSync('ps', ['-A', '-o', 'pid=,uid=,lstart=,args='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, LC_ALL: 'C' } }); } catch (e) { /* no ps */ }
+  const uid = typeof process.getuid === 'function' ? String(process.getuid()) : null;
+  // a claude binary, or claude-code run by node; only this user's sessions
+  const all = out.split('\n').map((l) => /^\s*(\d+)\s+(\d+)\s+(\w+ +\w+ +\d+ +[\d:]+ +\d+)\s+(\S+)(.*)$/.exec(l))
+    .filter((m) => m && (uid === null || m[2] === uid) && (path.basename(m[4]) === 'claude' || (/^node(js)?$/.test(path.basename(m[4])) && /claude-code\/cli/.test(m[5]))))
+    .map((m) => ({ pid: m[1], start: new Date(m[3]) }));
   return { version, since, n: all.length, stale: all.filter((p) => p.start.getTime() < since - 1000) };
 }
 function doctor() {

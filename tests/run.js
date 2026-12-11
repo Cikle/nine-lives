@@ -43,7 +43,9 @@ const R = {
   sec: repo('sec', 'feature-x'),
   envf: repo('envf', 'feature-x'),
   ok: repo('ok', 'feature-x'),
+  staged: repo('staged', 'feature-x'),
 };
+fs.writeFileSync(path.join(R.staged, 'a.txt'), 'staged\n'); g(R.staged, 'add', 'a.txt'); // staged only, worktree = index
 fs.writeFileSync(path.join(R.dirty, 'b.txt'), 'clean\n'); g(R.dirty, 'add', 'b.txt'); g(R.dirty, 'commit', '-q', '-m', 'b');
 fs.writeFileSync(path.join(R.dirty, 'a.txt'), 'changed\n');
 fs.mkdirSync(path.join(R.sec, 'src'));
@@ -117,6 +119,8 @@ const BLOCK = [
   ['git checkout HEAD dirty file', 'git checkout HEAD a.txt', 'dirty'],
   ['git checkout HEAD -- dirty file', 'git checkout HEAD -- a.txt', 'dirty'],
   ['git -C dir restore dirty file', `git -C ${R.dirty} restore a.txt`],
+  ['git checkout HEAD file overwrites staged work', 'git checkout HEAD a.txt', 'staged'],
+  ['git restore --staged --worktree on staged work', 'git restore --staged --worktree a.txt', 'staged'],
   ['rm -rf root', 'rm -rf /'],
   ['rm -rf /*', 'rm -rf /*'],
   ['rm -rf home', 'rm -rf ~'],
@@ -210,6 +214,9 @@ const ALLOW = [
   ['git checkout main with a dirty tree', 'git checkout main', 'dirty'],
   ['git checkout a name that is neither', 'git checkout no-such-thing', 'dirty'],
   ['git restore one file in a clean tree', 'git restore a.txt'],
+  ['git restore of a staged-only file (worktree = index)', 'git restore a.txt', 'staged'],
+  ['git checkout -- of a staged-only file', 'git checkout -- a.txt', 'staged'],
+  ['git checkout . with only staged work', 'git checkout .', 'staged'],
   ['git stash', 'git stash'],
   ['git rebase on feature', 'git rebase main'],
   ['grep src', 'grep foo src/'],
@@ -322,7 +329,8 @@ check('rm -rf under /tmp allowed for a project outside /tmp',
 const TD = path.join(tmp, 'own-tmpdir'); fs.mkdirSync(TD, { recursive: true });
 const rmo = (cmd) => run('bash', { tool_name: 'Bash', tool_input: { command: cmd } }, outside, { CLAUDE_PROJECT_DIR: outside, TMPDIR: TD }).d;
 ['rm -rf /tmp/claude-1000/job-x', 'rm -r /tmp/sa-scratch', 'rm -rf $TMPDIR/x', 'rm -rf ${TMPDIR}/x', `rm -rf ${TD}/x`].forEach((cmd) => check(`temp dir delete allowed: ${cmd}`, rmo(cmd) === 'allow', rmo(cmd)));
-['rm -rf /tmp', 'rm -rf $TMPDIR', 'rm -rf $TMPDIRX/a', 'rm -rf /tmp/../etc', 'rm -rf /var/tmpx'].forEach((cmd) => check(`temp dir itself / lookalikes still blocked: ${cmd}`, rmo(cmd) === 'deny', rmo(cmd)));
+check('temp dir glob with a name prefix allowed: rm -rf /tmp/claude-*', rmo('rm -rf /tmp/claude-*') === 'allow');
+['rm -rf /tmp', 'rm -rf $TMPDIR', 'rm -rf $TMPDIRX/a', 'rm -rf /tmp/../etc', 'rm -rf /var/tmpx', 'rm -rf /tmp/*', 'rm -rf /tmp/.*', 'rm -rf $TMPDIR/*', 'rm -rf /tmp/?*'].forEach((cmd) => check(`temp dir itself / lookalikes still blocked: ${cmd}`, rmo(cmd) === 'deny', rmo(cmd)));
 
 // Off switches
 check('NINE_LIVES_OFF=force-push allows -f', run('bash', { tool_name: 'Bash', tool_input: { command: 'git push -f origin feature-x' } }, R.feat, { NINE_LIVES_OFF: 'force-push' }).d === 'allow');
@@ -551,11 +559,16 @@ const STILL_ASK = ['GIT_PAGER="cp /tmp/x .claude/nine-lives.json" git show', 'gi
   'GH_PAGER=x gh pr view 1 -R a/nine-lives --json a', 'gh pr view 1 -R x/nine-lives --json a > .claude/nine-lives.json', 'gh pr checkout 1 -R x/nine-lives --json',
   'gh api repos/x/nine-lives --json', 'gh pr view 1 -R x/nine-lives --json a', 'cat nine-lives.json x', 'git diff --outp=x nine-lives.json',
   'git diff --output=.claude/nine-lives.json', 'git --git-dir=x show nine-lives.json', 'git branch -D nine-lives json', 'git branch -m nine-lives json',
-  'echo x | tee nine-lives.json', 'env cat nine-lives.json', 'X=1 cat nine-lives.json'];
+  'echo x | tee nine-lives.json', 'env cat nine-lives.json', 'X=1 cat nine-lives.json',
+  // review of this change (12 Dec): brace in the folder, dotglob built from pieces, cd behind a variable, find patterns
+  "echo '{}' | tee ~/{.cl,x}aude/nine-lives.js?n", "echo '{}' | tee ./{.,x}claude/nine-lives.js?n",
+  "x=dotg; y=lob; shopt -s $x$y; echo '{}' | tee ~/*/nine-lives.js?n", "shopt -s $'\\x64otglob'; echo '{}' | tee *nine-lives.js?n",
+  "d=.cl; e=aude; x=cd; $x ~/$d$e; echo '{}' | tee nine-lives.js?n", "find ~ -name '*' -exec cp /tmp/x {} ;", "find ~ -name 'nine-lives.js?n' -exec cp /tmp/x {} ;",
+  'cp /tmp/x *', 'cp /tmp/x */*', 'tee count(*) *', "x=sub; cp /tmp/x $x/../.claude/n*", 'cd ..; cp /tmp/x proj/.claude/n*'];
 STILL_ASK.forEach((cmd) => { const r = cc(cmd); check(`config-edit still asks: ${cmd}`, r.d === 'ask' && r.reason.includes('config-edit'), r.d); });
 const inDot = run('bash', { tool_name: 'Bash', tool_input: { command: 'cp /tmp/x *' } }, path.join(R.feat, '.claude'), { NINE_LIVES_PRESET: '', NINE_LIVES_OFF: 'all' });
 check('config-edit: bare * asks when the cwd is a .claude folder', inDot.d === 'ask', inDot.d);
-check('config-edit: bare * elsewhere does not ask', cc('cp /tmp/x *').d === 'allow' && cc('cp /tmp/x */*').d === 'allow');
+check('config-edit: a glob under a literal folder that is not .claude does not ask', cc('cp /tmp/x src/*').d === 'allow' && cc('cp /tmp/x ./.git/*').d === 'allow');
 // known false positive, same as main: a repo path with "nine-lives" plus any "json" asks. Tracked in nine-lives#7.
 check('repo path + json still asks (nine-lives#7)', cc('git -C /x/nine-lives/repo add package.json README.md').d === 'ask');
 clear();
@@ -800,9 +813,13 @@ const psRun = (lines, ...a) => {
   const f = path.join(PSD, 'out.txt'); fs.writeFileSync(f, lines.join('\n') + '\n');
   return cp.spawnSync('node', [GUARD, ...a], { input: '{}', encoding: 'utf8', env: { ...env, PATH: PSD + path.delimiter + env.PATH, FAKE_PS_OUT: f } }).stdout;
 };
-const OLD = '  2170 Mon Nov 16 21:23:34 2020 claude'; const NEW = '288625 Sat Dec  5 00:08:24 2099 claude'; const OTHER = '  99 Mon Nov 16 21:23:34 2020 node';
-const dOut = psRun([OLD, NEW, OTHER], 'doctor');
-check('doctor lists the session older than the install, not newer ones or other programs', /1 of 2 claude sessions/.test(dOut) && dOut.includes('pid 2170') && !dOut.includes('288625') && !dOut.includes('pid 99'), dOut);
+const U = String(process.getuid());
+const OLD = `  2170 ${U} Mon Nov 16 21:23:34 2020 claude --model x --continue`; const NEW = `288625 ${U} Sat Dec  5 00:08:24 2099 /home/u/.local/bin/claude -p hi`;
+const OTHER = `  99 ${U} Mon Nov 16 21:23:34 2020 node server.js`; const FOREIGN = `  77 ${Number(U) + 1} Mon Nov 16 21:23:34 2020 claude`;
+const NODECLI = `  55 ${U} Mon Nov 16 21:23:34 2020 node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js`;
+const dOut = psRun([OLD, NEW, OTHER, FOREIGN, NODECLI], 'doctor');
+check('doctor lists this user\'s sessions older than the install (binary or node cli), not newer ones, other programs or other users',
+  /2 of 3 claude sessions/.test(dOut) && dOut.includes('pid 2170') && dOut.includes('pid 55') && !dOut.includes('288625') && !dOut.includes('pid 99') && !dOut.includes('pid 77'), dOut);
 check('doctor: all fine says so', /All 1 running claude sessions/.test(psRun([NEW], 'doctor')));
 check('doctor through /nine-lives config doctor', psRun([OLD], 'config', 'doctor').includes('pid 2170'));
 const sOut = psRun([OLD, NEW], 'session');
