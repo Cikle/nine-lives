@@ -560,7 +560,7 @@ function makeGuard(cwd) {
       }
       case 'reset':
         if (longs.has('--hard')) hit('reset-hard', 'deny', '`reset --hard` throws away uncommitted work for good.',
-          'Use `git stash` to set work aside, or `git restore <file>` for one file, or `git reset --soft` / `--mixed`.');
+          'Use `git stash` to set work aside, or `git reset --soft` / `--mixed`.');
         break;
       case 'clean':
         if ((longs.has('--force') || hasS('f')) && !(longs.has('--dry-run') || hasS('n'))) hit('clean', 'deny',
