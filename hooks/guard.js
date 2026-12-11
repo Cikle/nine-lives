@@ -864,7 +864,7 @@ function hiddenHtml(text, add) {
     // a ">" inside a quoted attribute value (title=">") ends the match early: extend to the real end
     for (let k = 0; k < 5 && (tag.split('"').length % 2 === 0 || tag.split("'").length % 2 === 0); k++) {
       const nx = text.indexOf('>', end);
-      if (nx < 0 || nx - end > 3000) break;
+      if (nx < 0 || nx - end > 3000 || text.slice(end, nx).includes('<')) break; // never swallow the next tag
       tag = text.slice(m.index, nx + 1); end = nx + 1;
     }
     TAG.lastIndex = end;
@@ -874,7 +874,7 @@ function hiddenHtml(text, add) {
     // the element's text: up to its closing tag (or 2000 characters), child tags dropped
     const name = (/^<([a-z][a-z0-9-]*)/i.exec(tag) || [])[1] || '';
     let body = text.slice(end, end + 2000);
-    const close = body.toLowerCase().indexOf('</' + name.toLowerCase());
+    const close = body.toLowerCase().lastIndexOf('</' + name.toLowerCase()); // last: a same-name child must not cut it short
     if (close >= 0) body = body.slice(0, close);
     body = body.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
     if (body.length >= 20 && AI_CUE.test(body) && add('hidden-html', body)) return;
