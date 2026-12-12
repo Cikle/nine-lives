@@ -819,6 +819,7 @@ const lastLine = (r) => r.reason.trim().split('\n').pop();
   if (want !== 'warn') check(`mode ${m} x config-edit=${v}: ends with the config-edit switch`, lastLine(r).includes('{"rules":{"config-edit":"warn"}}'), lastLine(r));
 }));
 clear();
+check('bypass: relaxed preset denies its destructive asks, warns its workflow asks', pmr('bypassPermissions', 'git reset --hard', PRE('relaxed')).d === 'deny' && pmr('default', 'git reset --hard', PRE('relaxed')).d === 'ask' && got(pmr('bypassPermissions', 'git push origin main', PRE('relaxed')), 'push-main') === 'warn');
 check('bypass: strict preset denies every ask', pmr('bypassPermissions', 'pkill node', PRE('strict')).d === 'deny' && pmr('default', 'pkill node', PRE('strict')).d === 'ask');
 check('dontAsk + unattended auto: deny starts with the unattended line', (() => { const r = pmr('dontAsk', 'kubectl delete pod x', { NINE_LIVES_UNATTENDED: '' }); return r.d === 'deny' && r.reason.startsWith(UA_LINE) && lastLine(r).includes('{"bypass":{"infra-delete":"warn"}}'); })());
 put(UCFG, { bypass: { 'add-all': 'deny', 'infra-delete': 'warn', 'merge-gate': 'ask', 'config-edit': 'deny' } });
