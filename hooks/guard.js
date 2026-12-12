@@ -958,7 +958,7 @@ function makeGuard(cwd) {
       const c = cmd0(s);
       if (!c || s.every((x) => KEYWORDS.test(x) || /^[A-Za-z_]\w*=/.test(x))) return true;
       if (!NO_CODE.has(c)) return false;
-      if (c === 'sed') return !sedExec(s);
+      if (c === 'sed') return !sedExec(s) && !s.some((a) => /^-[a-zA-Z]*f|^--file/.test(a)); // -f: the script (and its e) is elsewhere
       if (c === 'gh') return !/^(alias|extension|ext)$/.test(s[s.indexOf(c) + 1] || '');
       if (c === 'crontab') { const a = s.slice(s.indexOf(c) + 1); return a.length > 0 && a.every((x) => x === '-l'); } // only lists; bare crontab reads stdin
       if (c === 'sort') return !s.some((a) => a.startsWith('--compress-prog')); // runs a program

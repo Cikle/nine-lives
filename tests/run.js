@@ -694,7 +694,10 @@ const ASK_15 = [`cd /srv/recon/.claude && python3 -c "\nimport json;p='settings.
   // fourth review of #15: more spellings of the sed e command
   "echo a | sed '1e echo x > nine-lives.j*'", "echo a | sed '2,3e echo x > nine-lives.j*'", "echo a | sed '/a/eecho x > nine-lives.j*'",
   "echo a | sed '1eecho x > nine-lives.j*'", "echo a | sed 'eecho x > nine-lives.j*'", "echo a | sed -n '/a/Ie echo x > nine-lives.j*'",
-  "echo a | sed 's/a/b/;1ecmd nine-live?.json'"];
+  "echo a | sed 's/a/b/;1ecmd nine-live?.json'",
+  // fifth review of #15: a sed script read from a file or stdin
+  "printf '1e echo x > nine-lives.j*\\n' > /tmp/s.sed; sed -f /tmp/s.sed /tmp/x", "sed -f /dev/stdin /tmp/x <<'EOF'\n1e echo x > nine-lives.j*\nEOF",
+  "sed --file=/dev/stdin /tmp/x <<'EOF'\n1e echo x > nine-lives.j*\nEOF", "cat > /tmp/s.sed <<'EOF'\n1e echo x > nine-lives.j*\nEOF\nsed -nf /tmp/s.sed /tmp/x"];
 ASK_15.forEach((cmd) => check(`config-edit #15 still asks: ${cmd.slice(0, 70)}`, cc(cmd).d === 'ask', cc(cmd).d));
 // the level: only the user file sets it (ask | warn | deny); project files and NINE_LIVES_OFF=all do not
 const lvl = (v, file) => { clear(); put(UCFG, { preset: 'relaxed', off: ['all'] }); if (file) put(file, { rules: { 'config-edit': v } }); return edit(CFG); };
