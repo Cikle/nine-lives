@@ -50,6 +50,7 @@ const RULES = {
 const PRESETS = ['strict', 'balanced', 'relaxed'];
 const MODES = ['off', 'warn', 'ask', 'block'];
 // A project file may lower these only as far as "ask"; user file and env may switch them off.
+const CONFIG_EDIT_MODES = ['ask', 'warn', 'deny']; // the config-edit check: set only in ~/.claude/nine-lives.json
 const FLOOR = new Set(['secret-read', 'env-dump', 'secret-scan', 'rm-rf', 'repo-delete', 'merge-admin', 'disk-wipe']);
 const KEYS = ['preset', 'rules', 'protectedBranches', 'allowCommands', 'secretFiles', 'ignorePaths', 'outboundHosts', 'off', 'warnOnce', 'unattended', 'log'];
 const DEFAULT_HOSTS = ['github.com', 'api.github.com', '*.anthropic.com', 'localhost'];
@@ -100,7 +101,9 @@ function cleanLayer(data, label, warn) { // keeps the valid keys, warns about th
     else {
       out.rules = {};
       Object.entries(data.rules).forEach(([id, m]) => {
-        if (!RULES[id]) bad(`unknown rule "${id}" ignored (see /nine-lives)`);
+        if (id === 'config-edit') {
+          if (CONFIG_EDIT_MODES.includes(m)) out.configEdit = m; else bad(`rule "config-edit" is ${JSON.stringify(m)}, must be one of ${CONFIG_EDIT_MODES.join(', ')}; ignored`);
+        } else if (!RULES[id]) bad(`unknown rule "${id}" ignored (see /nine-lives)`);
         else if (!MODES.includes(m)) bad(`rule "${id}" is ${JSON.stringify(m)}, must be one of ${MODES.join(', ')}; ignored`);
         else out.rules[id] = m;
       });
@@ -139,6 +142,7 @@ function loadConfig(root) {
   ];
   const layers = [];
   files.forEach((f) => {
+    if (f.project && f.file === files[0].file) return; // project root is the home folder: that file is the user file
     const r = readJson(f.file);
     if (!r) return;
     if (r.err) { warn(`nine-lives: ignoring ${f.name}: ${r.err}. Defaults are used for that file. Fix or delete it.`); return; }
@@ -154,7 +158,7 @@ function loadConfig(root) {
   layers.push({ src: 'env', project: false, data: envData, name: 'environment' });
 
   const cfg = { preset: { v: 'balanced', src: 'default' }, protectedBranches: { v: ['main', 'master'], src: 'default' },
-    warnOnce: { v: true, src: 'default' }, unattended: { v: 'auto', src: 'default' }, log: { v: true, src: 'default' },
+    warnOnce: { v: true, src: 'default' }, unattended: { v: 'auto', src: 'default' }, log: { v: true, src: 'default' }, configEdit: { v: 'ask', src: 'default' },
     rules: {}, allowCommands: [], secretFiles: [], ignorePaths: [], warnings,
     outboundHosts: DEFAULT_HOSTS.map((h) => ({ pat: h, src: 'default' })) };
   layers.forEach((l) => { if (l.data.preset) cfg.preset = { v: l.data.preset, src: l.src }; });
@@ -175,6 +179,9 @@ function loadConfig(root) {
     if (l.data.warnOnce !== undefined) cfg.warnOnce = { v: l.data.warnOnce, src: l.src };
     if (l.data.unattended !== undefined) cfg.unattended = { v: l.data.unattended, src: l.src };
     if (l.data.log !== undefined) cfg.log = { v: l.data.log, src: l.src };
+    // a cloned repo must not be able to switch off the check that guards its own config
+    if (l.data.configEdit && l.src === 'user') cfg.configEdit = { v: l.data.configEdit, src: l.src };
+    else if (l.data.configEdit) warn(`nine-lives: ${l.name}: "config-edit" is read only from ~/.claude/nine-lives.json; ignored`);
     (l.data.allowCommands || []).forEach((e) => {
       try { cfg.allowCommands.push({ pat: e.pattern, note: e.note || '', src: l.src, project: l.project, test: cmdMatcher(e.pattern) }); } catch (x) { warn(`nine-lives: ${l.name}: allowCommands entry ${JSON.stringify(e.pattern)} is not a valid regex; ignored`); }
     });
@@ -265,12 +272,66 @@ function stripHeredocs(s) {
     (m) => m.slice(0, m.indexOf('\n')));
 }
 
-function split(src) { // -> { segs: string[][], subs: string[] }
-  const segs = []; const subs = [];
-  let words = []; let cur = ''; let has = false; let q = null; let i = 0;
+// Quote-aware pass for the config-edit check: takes heredoc bodies and # comments out of the command.
+// -> { ok, code, bodies: [{ text, expand }] }. ok=false when it cannot be sure (open quote, missing end line,
+// a comment inside `...` or any ( )): then nothing counts as read-only.
+function shellScan(src) {
+  let code = ''; const bodies = []; const pending = []; let q = null; let bt = false; let pd = 0; let i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    if (q === "'") { code += c; if (c === "'") q = null; i++; continue; }
+    if (c === '\\') { code += src.slice(i, i + 2); i += 2; continue; }
+    if (q === '"' && c === '"') { code += c; q = null; i++; continue; }
+    if (c === '`') bt = !bt;
+    if (c === '$' && src[i + 1] === '(') { pd++; code += '$('; i += 2; continue; }
+    // any open paren: (( 1 # )) is arithmetic, where # is not a comment, so a # inside any ( ) is not trusted
+    if (c === '(' && (!q || pd)) pd++; else if (pd && c === ')') pd--;
+    if (q === '"') { code += c; i++; continue; }
+    if (c === "'" || c === '"') { q = c; code += c; i++; continue; }
+    if (c === '#' && (i === 0 || /[\s;&|()]/.test(src[i - 1]))) {
+      if (bt || pd) return { ok: false };
+      while (i < src.length && src[i] !== '\n') i++;
+      continue;
+    }
+    if (src.startsWith('<<<', i)) { code += '<<<'; i += 3; continue; }
+    if (src.startsWith('<<', i)) {
+      const m = /^<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|\\?([A-Za-z_][\w-]*))/.exec(src.slice(i));
+      if (!m) return { ok: false };
+      pending.push({ strip: !!m[1], delim: m[2] !== undefined ? m[2] : m[3] !== undefined ? m[3] : m[4], expand: m[4] !== undefined && !m[0].includes('\\') });
+      i += m[0].length; continue;
+    }
+    if (c === '\n' && pending.length) {
+      code += '\n'; i++;
+      for (const h of pending) {
+        let text = '';
+        for (;;) {
+          if (i >= src.length) return { ok: false };
+          let e = src.indexOf('\n', i); if (e < 0) e = src.length;
+          const line = src.slice(i, e); i = e + 1;
+          if ((h.strip ? line.replace(/^\t+/, '') : line) === h.delim) break;
+          text += line + '\n';
+        }
+        bodies.push({ text, expand: h.expand });
+      }
+      pending.length = 0; continue;
+    }
+    code += c; i++;
+  }
+  if (q || bt || pd || pending.length) return { ok: false };
+  return { ok: true, code, bodies };
+}
+
+// -> { segs: string[][], subs: string[], outs: string[] (output redirect targets) }. segs[n].g[k] and outs.g[k]:
+// the word has an unquoted * ? or [ (a shell glob)
+function split(src) {
+  const segs = []; const subs = []; const outs = []; outs.g = [];
+  let words = []; let g = []; let cur = ''; let has = false; let glob = false; let q = null; let i = 0;
   let skip = false; // the next word is the target of an output redirect (> file): not part of the command
-  const endWord = () => { if (has) { if (skip) skip = false; else words.push(cur); } cur = ''; has = false; };
-  const endSeg = () => { endWord(); if (words.length) segs.push(words); words = []; skip = false; };
+  const endWord = () => {
+    if (has) { if (skip) { skip = false; outs.push(cur); outs.g.push(glob); } else { words.push(cur); g.push(glob); } }
+    cur = ''; has = false; glob = false;
+  };
+  const endSeg = () => { endWord(); if (words.length) { words.g = g; segs.push(words); } words = []; g = []; skip = false; };
   while (i < src.length) {
     const c = src[i];
     if (q === "'") { if (c === "'") q = null; else cur += c; has = true; i++; continue; }
@@ -295,15 +356,18 @@ function split(src) { // -> { segs: string[][], subs: string[] }
     if (c === '<' || c === '>') { // redirect: drop the fd digits (2>&1), the &N target and an output file name
       if (has && /^\d+$/.test(cur)) { cur = ''; has = false; } else endWord();
       i++;
+      const out = c === '>' || src[i] === '>'; // "<>" opens the file for writing too
       while (src[i] === '>' || src[i] === '<' || src[i] === '|') i++;
-      if (src[i] === '&') { i++; while (/[\d-]/.test(src[i] || '')) i++; } else if (c === '>') skip = true;
+      // >&2 and >&- copy a file descriptor; ">&2/x" or ">&file" writes to a file named by the whole word
+      if (src[i] === '&' && /^&(\d+|-|\d+-)(?=$|[\s;|&()<>])/.test(src.slice(i))) { i++; while (/[\d-]/.test(src[i] || '')) i++; } else if (out) { if (src[i] === '&') i++; skip = true; }
       continue;
     }
     if (/\s/.test(c)) { endWord(); i++; continue; }
+    if ('*?['.includes(c)) glob = true;
     cur += c; has = true; i++;
   }
   endSeg();
-  return { segs, subs };
+  return { segs, subs, outs };
 }
 
 // ---------- the guard ----------
@@ -836,13 +900,19 @@ function makeGuard(cwd) {
     c.cwd = path.resolve(c.cwd, t); c.dirs.push(c.cwd);
   }
 
-  // Config edits: always "ask", whatever the config says. Not a rule, so no mode, off switch or allowCommands touches it.
-  const askConfig = (what) => hits.push({ id: 'config-edit', level: 'ask', seg: null,
-    why: `${what} changes the nine-lives guard config. Approve only if the user asked for exactly this change in chat.`,
-    fix: 'Read the change in this prompt. If you did not ask for it, deny it.' });
+  // Config edits: "ask" by default. Not a normal rule: only ~/.claude/nine-lives.json sets its level (ask | warn | deny),
+  // and no preset, "off" list, project file or allowCommands touches it.
+  const askConfig = (what) => hits.push({ id: 'config-edit', level: cfg.configEdit.v === 'deny' ? 'block' : cfg.configEdit.v, seg: null,
+    why: `${what} can change the guard's own config (nine-lives.json, Claude settings, hooks or plugins).`,
+    fix: cfg.configEdit.v === 'ask' ? 'Approve only if the user asked for exactly this change in chat. Read the change in this prompt; if you did not ask for it, deny it.'
+      : 'Make this change only if the user asked for exactly this change in chat.' });
   const CFG_NAMES = ['nine-lives.json', '.nine-lives.json'];
+  // settings*.json, hooks/ and plugins/ inside a .claude folder: they decide which hooks run
+  const CLAUDE_CFG = /(^|\/)\.claude\/+(settings[^/]*\.json|hooks|plugins)(\/|$)/i;
   const READONLY = new Set(['cat', 'ls', 'head', 'tail', 'wc', 'stat', 'file', 'less', 'more', 'grep', 'egrep', 'fgrep', 'rg', 'diff', 'jq', 'test', '[',
-    'echo', 'pwd', 'cd']);
+    'echo', 'pwd', 'cd', 'cut']);
+  // these have no option that writes a file or runs a program, so a $x argument cannot turn them into a writer
+  const DOLLAR_OK = new Set(['cat', 'ls', 'head', 'tail', 'wc', 'stat', 'file', 'grep', 'egrep', 'fgrep', 'diff', 'jq', 'test', '[', 'echo', 'pwd', 'cut']);
   function checkConfigFile(p) { // Edit / Write tools
     if (typeof p !== 'string' || !p) return;
     const abs = path.resolve(cwd, p);
@@ -850,52 +920,138 @@ function makeGuard(cwd) {
     try { link = fs.readlinkSync(abs); } catch (e) { /* not a symlink */ } // also catches a dangling link
     if ([abs, real(abs), link].some((x) => CFG_NAMES.includes(path.basename(x).toLowerCase()))) askConfig(`Editing ${p}`);
   }
-  function checkConfigCommand(src) { // Bash: text and glob heuristics, then read-only commands are let through
+  function checkConfigCommand(src) { // Bash: does the text name a config target, and can the command write anything?
+    const scan = shellScan(src);
     const norm = src.replace(/['"\\]/g, '');
-    const { segs, subs } = split(stripHeredocs(src));
     // `count(*)`: unquoted it is a bash syntax error, quoted it is plain text, and as a find/rsync pattern it only
     // matches names that start with "count(". So it never reaches a config file (it made sqlite3/python asks).
-    const toks = norm.replace(/(\w)\(\s*\*\s*\)/g, '$1()').split(/[\s;|&<>()]+/).filter(Boolean); // raw words, redirect targets included
+    const words = (s) => s.replace(/(\w)\(\s*\*\s*\)/g, '$1()').split(/[\s;|&<>()]+/).filter(Boolean);
+    const toks = words(norm); // raw words, heredoc bodies and redirect targets included
     // A glob that can match a config name counts, wherever it points: as a shell glob or as a find -name / rsync
     // pattern, and its folder can be a symlink made earlier in the same command (no folder-based exemption).
     const globCan = (g, names) => {
       try { const re = new RegExp('^' + globRe(g.replace(/\[[^\]]*\]/g, '?'), false) + '$', 'i'); return names.some((n) => re.test(n)); } catch (e) { return true; }
     };
-    // braces alone ({} in find -exec, JSON) are not a glob, as before; with a glob, a brace list counts like "*"
-    const globHit = toks.some((w) => /[*?[]/.test(w) && globCan(w.replace(/\{[^{}]*\}/g, '*').split('/').pop(), [...CFG_NAMES, '.claude']));
-    const dirHit = toks.some((w) => path.basename(w) === '.claude');
-    // "lives" + "json" in any order also catches names built from pieces (${a}e-lives.json, nin{e}-lives.json, $(echo ne)-lives.json)
-    const named = (/lives/i.test(norm) && /json/i.test(norm)) || globHit || dirHit || (norm.includes('.claude') && /[$`{]/.test(norm));
+    // braces alone ({} in find -exec, JSON) are not a glob, as before; with a glob, a brace list counts like "*".
+    // The file name part is matched against the config names; a folder part starting with "." against ".claude".
+    const globTok = (w) => {
+      const parts = w.replace(/\{[^{}]*\}/g, '*').split('/');
+      return /[*?[]/.test(w) && (globCan(parts.pop(), [...CFG_NAMES, '.claude']) || parts.some((c) => /^[.[]/.test(c) && /[*?[]/.test(c) && globCan(c, ['.claude'])));
+    };
+    // A quoted * ? [ is plain text (grep ".*", JSON "[1]") only while no command in the line can run code: then nothing
+    // can expand it later. As soon as one command can (sh, env, sudo, awk, python, curl, an unknown program), every
+    // quoted word that can reach stdout or a script counts, and so does every heredoc body (echo '..' | sh,
+    // cat > s.sh <<EOF .. EOF; sh s.sh). Quoted words in x=value and for-lists always count (a later $x expands them).
+    // shortcut: unknown commands count as running code; add a command to NO_CODE when a false ask shows up.
+    const NO_CODE = new Set([...READONLY, 'gh', 'sort', 'uniq', 'tr', 'printf', 'tee', 'cp', 'mv', 'mkdir', 'touch', 'chmod', 'date', 'sleep',
+      'true', 'false', 'sed', 'jq', 'crontab', 'for']);
+    NO_CODE.delete('rg'); // rg --pre runs a program
+    // these never copy their own arguments to stdout, so their quoted patterns cannot become someone's code
+    const NO_ECHO = new Set(['grep', 'egrep', 'fgrep', 'cut', 'sort', 'uniq', 'tr', 'tee', 'cp', 'mv', 'mkdir', 'touch', 'chmod', 'test', '[', 'cd',
+      'true', 'false', 'sleep', 'pwd']);
+    const KEYWORDS = /^(!|\{|\}|if|then|else|elif|fi|do|done|while|until|time)$/;
+    const cmd0 = (s) => s.find((x) => !KEYWORDS.test(x)) || ''; // "do printf x" -> printf
+    // sed runs a shell with the e command or the e flag of s///; gh alias/extension run programs; crontab installs a schedule
+    // an e after an address character (1e, /a/e, /a/Ie, $e, !e, ;e, {e) or at the start of a script: may be the e command
+    const sedExec = (s) => s.some((a) => /(^|[\d$/!}IM;{\s,])e/.test(a) || /(^|[;\n{])[^;\n{]*?s([^\w\s\\])(?:\\.|(?!\2)[^\\])*\2(?:\\.|(?!\2)[^\\])*\2[a-zA-Z\d]*e/.test(a));
+    const noCode = (s) => {
+      const c = cmd0(s);
+      if (!c || s.every((x) => KEYWORDS.test(x) || /^[A-Za-z_]\w*=/.test(x))) return true;
+      if (!NO_CODE.has(c)) return false;
+      if (c === 'sed') return !sedExec(s) && !s.some((a) => /^-[a-zA-Z]*f|^--file/.test(a)); // -f: the script (and its e) is elsewhere
+      if (c === 'gh') return !/^(alias|extension|ext)$/.test(s[s.indexOf(c) + 1] || '');
+      if (c === 'crontab') { const a = s.slice(s.indexOf(c) + 1); return a.length > 0 && a.every((x) => x === '-l'); } // only lists; bare crontab reads stdin
+      if (c === 'sort') return !s.some((a) => a.startsWith('--compress-prog')); // runs a program
+      return true;
+    };
+    const parts = []; // split() of the command and of every $(...) in it
+    const collect = (s, depth) => { if (depth > 5) return; const p = split(s); parts.push(p); p.subs.forEach((x) => collect(x, depth + 1)); };
+    collect(scan.ok ? scan.code : src, 0);
+    const allSegs = parts.flatMap((p) => p.segs);
+    const runsCode = !scan.ok || !allSegs.every(noCode);
+    const cronInstall = allSegs.some((s) => cmd0(s) === 'crontab' && !noCode(s));
+    const counts = (s, k) => s.g[k] || /^[A-Za-z_]\w*=/.test(s[k]) || cmd0(s) === 'for' || !noCode(s) || (runsCode && (!NO_ECHO.has(cmd0(s)) || /^[*?[]+$/.test(s[k]))); // tr x '*' builds a glob
+    // crontab lines start with 5 time fields (* * * * *); in echo/printf text for crontab they are not globs
+    const cronless = (s, w) => (cronInstall && /^(echo|printf)$/.test(cmd0(s)) ? w.replace(/^\s*(?:[*\d][*\d,/-]*\s+){5}/, '') : w);
+    // the words inside a quoted code string: x=, quotes and backslashes off ("glob('nine-lives.j*')" -> nine-lives.j*)
+    const inner = (w) => words(w.replace(/^[A-Za-z_]\w*=/, '').replace(/['"\\]/g, ' '));
+    const globHit = parts.some((p) => p.outs.some((w, k) => p.outs.g[k] && globTok(w)) || p.segs.some((s) => s.some((w, k) => counts(s, k) && inner(cronless(s, w)).some(globTok))))
+      || (scan.ok && runsCode && scan.bodies.some((b) => words(b.text.replace(/['"\\]/g, ' ')).some(globTok)));
+    // a .claude folder itself, its settings/hooks/plugins, or a path in it the text does not fully show ($x, *, .., {a,b})
+    const claudeTok = (w) => {
+      const k = w.lastIndexOf('.claude'); if (k < 0) return false;
+      const rest = w.slice(k + 7);
+      if (rest && rest[0] !== '/') return /^[$`{*?[#]/.test(rest);
+      return /[$`{*?[#]|\.\./.test(rest) || path.posix.normalize('/' + rest) === '/' || CLAUDE_CFG.test('.claude' + rest);
+    };
+    const inClaude = /(^|\/)\.claude(\/|$)/.test(cwd) && toks.some((w) => /(^|\/)(settings[^/]*\.json|hooks|plugins)(\/|$)|\.\./i.test(w) || /[*?[]/.test(w));
+    // "lives" + "json" in any order also catches names built from pieces (${a}e-lives.json, nin{e}-lives.json, $(echo ne)-lives.json).
+    // A name like nine-lives.log or nine-lives-notes.md before a space or the end is not a config name, so it does not count.
+    const livesText = norm.replace(/lives[\w-]*\.(?!j)[a-z0-9]{1,5}(?=$|[\s;|&<>])/gi, '');
+    const livesHit = /lives/i.test(livesText) && /json/i.test(livesText);
     const forget = /guard\.js\W+config\W+forget/.test(norm);
-    if (!named && !forget) return;
+    if (!livesHit && !globHit && !forget && !inClaude && !toks.some(claudeTok)) return;
     // read-only shapes: no VAR=x prefix (GIT_PAGER=sh git show runs a program), plain ASCII (no look-alike spaces)
     const GITREAD = ['diff', 'log', 'show', 'status', 'blame'];
     const BRANCH_RO = ['--show-current', '--list', '-a', '-r', '-v', '-vv', '--all', '--remotes'];
+    // git add only stages a file; it counts as plain when a .claude path is all the text names (not a nine-lives.json)
+    const addOk = !livesHit && !globHit;
     const gitRo = (s) => {
       let i = 1;
       while (s[i] === '-C' || s[i] === '--no-pager') i += s[i] === '-C' ? 2 : 1; // never -c, --exec-path, --git-dir
       const sub = s[i]; const rest = s.slice(i + 1);
       if (rest.some((a) => /^--o/.test(a))) return false; // --output and its abbreviations write a file
+      if (sub === 'add' && addOk) return rest.every((a) => !a.startsWith('-') || /^(-A|--all|-u|--update|-v|--verbose|-f|--force|-n|--dry-run|--)$/.test(a));
       return GITREAD.includes(sub) || (sub === 'branch' && rest.every((a) => BRANCH_RO.includes(a)));
     };
-    // gh: these verbs only print; --web hands the URL to a browser program
-    const ghRo = (s) => (/^(pr|issue)$/.test(s[1]) ? /^(view|list|checks|status|diff)$/.test(s[2] || '') : s[1] === 'repo' && s[2] === 'view')
-      && !s.some((a) => /^--web/.test(a) || /^-[a-zA-Z]*w/.test(a));
+    // gh: these verbs print or talk to GitHub only; --web hands the URL to a browser program, --editor runs an editor
+    const ghRo = (s) => (/^(pr|issue)$/.test(s[1]) ? /^(view|list|checks|status|diff|comment|create|edit|close|reopen)$/.test(s[2] || '') : s[1] === 'repo' && s[2] === 'view')
+      && !s.some((a) => /^--(web|editor)/.test(a) || /^-[a-zA-Z]*[we]/.test(a));
     // find only lists unless it has an action that runs, deletes or writes; a glob word must not be able to expand
     // to one (a file named "-exec" in the folder would do it)
     const FIND_ACT = ['-exec', '-execdir', '-ok', '-okdir', '-delete', '-fprint', '-fprint0', '-fprintf', '-fls'];
     const findRo = (s) => !s.some((a) => FIND_ACT.includes(a) || (/[*?[]/.test(a) && globCan(a, FIND_ACT)));
+    // x=... alone only sets a shell variable; these names change what other programs run or read
+    const RISKY_VAR = /^(GIT_|GH_|LESS|PAGER$|MANPAGER$|EDITOR$|VISUAL$|BASH_ENV$|ENV$|PROMPT_COMMAND$|LD_|PS4$|SHELLOPTS$|BASHOPTS$|IFS$|PATH$|CDPATH$|HOME$|NODE_OPTIONS$|PYTHON)/;
     // exact names: ./echo or ./cat could be a planted script
     const roSeg = (s) => {
+      if (s.every((x) => /^[A-Za-z_]\w*=/.test(x))) return s.every((x) => !RISKY_VAR.test(x.split('=')[0]));
+      if (s.slice(1).some((a) => a.includes('$'))) return DOLLAR_OK.has(s[0]);
       return READONLY.has(s[0]) || (s[0] === 'git' && gitRo(s)) || (s[0] === 'gh' && ghRo(s)) || (s[0] === 'find' && findRo(s));
     };
-    // 2>&1 and >/dev/null write nothing; ">&2/x" is a file, so the fd number must end there
-    const noOut = src.replace(/\d*>&\d+(?=$|[\s;|&)])|\d*>\s*\/dev\/null(?=$|[\s;|&)])/g, '');
-    // $'..', $x and brace lists change words after the guard read them ($'-exec', {-exec,cp,..}): never read-only
-    // one plain line only: the parser is not quote-aware for heredocs (echo "<<A") or comments (# it's), and both
-    // can hide the next line from it, so "<<", "#" and newlines are never read-only
-    const readOnly = !forget && /^[\t\x20-\x7e]*$/.test(src) && !/[${}#]|<</.test(src) && !noOut.includes('>') && !subs.length && segs.every(roSeg);
-    if (!readOnly) askConfig('This command');
+    // an output redirect is fine when it is a plain path that is not a config target, from every folder a cd reached
+    const dirs = [cwd]; let lost = false;
+    const plainPath = (t) => /^[\w@%+=:,./~-]+$/.test(t);
+    const cfgPath = (a) => {
+      let link = '';
+      try { link = fs.readlinkSync(a); } catch (e) { /* not a symlink */ }
+      return [a, real(a), link].some((x) => x && (CFG_NAMES.includes(path.basename(x).toLowerCase()) || /(^|\/)\.claude\/*$/.test(x) || CLAUDE_CFG.test(x)));
+    };
+    const outOk = (t) => {
+      if (!plainPath(t)) return false;
+      const p = t.replace(/^~(?=\/|$)/, os.homedir());
+      if (!path.isAbsolute(p) && lost) return false;
+      return (path.isAbsolute(p) ? [p] : dirs.map((d) => path.resolve(d, p))).every((a) => !cfgPath(a));
+    };
+    // $'..' and brace lists change words after the guard read them ($'-exec', {-exec,cp,..}): never read-only.
+    // An unquoted heredoc runs the $(...) in its body. Comments and heredoc bodies are gone once the scan is sure.
+    const roStr = (s, depth) => {
+      const sc = shellScan(s);
+      if (depth > 5 || !sc.ok || sc.bodies.some((b) => b.expand && /`|\$\(/.test(b.text))) return false;
+      const code = sc.code.replace(/\$\{\w+\}/g, '$v');
+      if (!/^[\t\n\x20-\x7e]*$/.test(code) || /[{}]|\$'/.test(code)) return false;
+      const { segs, subs, outs } = split(code);
+      for (const s of segs) {
+        if (s[0] === 'cd') {
+          const t = s.slice(1).filter((x) => x !== '--' && !/^-[LPe@]+$/.test(x))[0];
+          if (t === undefined) dirs.push(os.homedir());
+          else if (plainPath(t) && t !== '-' && !/^~[^/]/.test(t)) dirs.push(path.resolve(dirs[dirs.length - 1], t.replace(/^~(?=\/|$)/, os.homedir())));
+          else lost = true;
+        } else if (!roSeg(s)) return false;
+      }
+      return subs.every((x) => roStr(x, depth + 1)) && outs.every(outOk);
+    };
+    if (forget || !roStr(src, 0)) askConfig('This command');
   }
 
   return { hits, hit, analyzeString, isSecretPath, cfg, root, checkConfigFile, checkConfigCommand, checkObfuscated };
@@ -928,19 +1084,21 @@ function unseenWarns(warns, sessionId) {
   return fresh;
 }
 
-const UNATTENDED_LINE = 'Unattended run: no one can approve this. Do the safe alternative or report it as blocked.';
+const CONFIG_EDIT_LINE = `Only ${USER_HINT} changes this check: {"rules":{"config-edit":"warn"}} (ask | warn | deny). A project file cannot.`;
+const UNATTENDED_LINE ='Unattended run: no one can approve this. Do the safe alternative or report it as blocked.';
 // unattended: nobody can answer a prompt, so every "ask" (config-edit included) becomes "deny"
 function emit(hits, warnings, sessionId, unattended) {
   const lvl = (l) => hits.filter((h) => h.level === l);
   const blocks = lvl('block'); const asks = lvl('ask');
-  const warns = blocks.length || asks.length ? [] : unseenWarns(lvl('warn'), sessionId);
+  // a config-edit note shows every time: each one is a different change to the guard's own config
+  const warns = blocks.length || asks.length ? [] : unseenWarns(lvl('warn').filter((h) => h.id !== 'config-edit'), sessionId).concat(lvl('warn').filter((h) => h.id === 'config-edit'));
   const pre = warnings.length ? warnings.join('\n') + '\n\n' : '';
   const out = (o) => process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...o } }));
   const next = (h) => (h.level === 'block'
     ? 'Next: tell the user why in one sentence and ask: "Allow this once, always for this project, or keep blocking?" No config change without their yes.'
     : 'Approve to allow once; say "always allow this for this project" to remember it.');
   // unattended: nobody can approve or change the config, so only the reason and the safe alternative are useful
-  const msg = (h) => (h.id === 'config-edit' ? `nine-lives [config-edit]: ${h.why}\n${h.fix}\nThis check cannot be switched off.`
+  const msg = (h) => (h.id === 'config-edit' ? `nine-lives [config-edit]: ${h.why}\n${h.fix}\n${CONFIG_EDIT_LINE}`
     : `nine-lives [${h.id}]: ${h.why}\nInstead: ${h.fix}${unattended ? '' : `\n${next(h)}\n${offLine(h)}`}`);
   if (blocks.length) return out({ permissionDecision: 'deny', permissionDecisionReason: pre + blocks.map(msg).join('\n\n') + (unattended ? '\n\n' + UNATTENDED_LINE : '') });
   if (asks.length && unattended) return out({ permissionDecision: 'deny', permissionDecisionReason: pre + asks.map(msg).join('\n\n') + '\n\n' + UNATTENDED_LINE });
@@ -1155,6 +1313,7 @@ function showConfig(cfg, root) {
   L.push(`warnOnce: ${cfg.warnOnce.v}   (from ${cfg.warnOnce.src})`);
   L.push(`unattended: ${cfg.unattended.v}   (from ${cfg.unattended.src})`);
   L.push(`log: ${cfg.log.v}   (from ${cfg.log.src})`);
+  L.push(`config-edit: ${cfg.configEdit.v}   (from ${cfg.configEdit.src}; ask | warn | deny, only in ${USER_HINT})`);
   const lst = (n, a) => L.push(`${n}: ${a.length ? a.map((x) => `${x.pat} [${x.src}]`).join(', ') : '(none)'}`);
   lst('secretFiles', cfg.secretFiles); lst('ignorePaths', cfg.ignorePaths); lst('outboundHosts', cfg.outboundHosts);
   L.push('', 'Remembered allowances (allowCommands):');
@@ -1182,7 +1341,7 @@ function forget(root, what, user) {
     if (!r) continue;
     if (r.err) return `nine-lives: ${f} is not valid JSON (${r.err}); not touched. Fix it by hand first.`;
     const d = r.data; let hit = false;
-    if (RULES[what]) {
+    if (RULES[what] || what === 'config-edit') {
       if (d.rules && what in d.rules) { delete d.rules[what]; hit = true; }
       if (Array.isArray(d.off) && d.off.includes(what)) { d.off = d.off.filter((x) => x !== what); hit = true; }
     } else if (Array.isArray(d.allowCommands)) {
@@ -1197,6 +1356,10 @@ function forget(root, what, user) {
 }
 
 function showWhy(cfg, id) {
+  if (id === 'config-edit') {
+    return ['config-edit: a command or edit that can write nine-lives.json, Claude settings*.json, hooks or plugins could switch the guard off.',
+      `active here: ${cfg.configEdit.v} (from ${cfg.configEdit.src})`, CONFIG_EDIT_LINE].join('\n');
+  }
   if (!RULES[id]) return `nine-lives: no rule called "${id}". Rules: ${Object.keys(RULES).join(', ')}`;
   const r = RULES[id];
   return [`${id}: ${r[0]}`, `strict: ${r[1]}   balanced: ${r[2]}   relaxed: ${r[3]}`,
