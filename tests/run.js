@@ -670,13 +670,26 @@ const ASK_15 = [`cd /srv/recon/.claude && python3 -c "\nimport json;p='settings.
   'cd ~/.claude; echo 1 > settings.json', 'cd $D; echo 1 > settings.json; ls ~/.claude', 'echo x > cl-link/settings.json; ls .claude',
   'rg --files $d ~/.claude/plugins', 'git diff $x ~/.claude/settings.json', 'GIT_PAGER=x; git log ~/.claude/settings.json',
   'gh issue create -t x -b nine-lives.json --editor', 'gh issue create -t x -b nine-lives.json -e', 'echo hi >&~/.claude/settings.json',
-  'cp /tmp/x ~/.claude/nine-lives.log; mv ~/.claude/nine-lives.log ~/.claude/nine-lives.json'];
+  'cp /tmp/x ~/.claude/nine-lives.log; mv ~/.claude/nine-lives.log ~/.claude/nine-lives.json',
+  // review of #15: <> writes, quoted globs that a shell or interpreter expands, # inside (( ))
+  'echo x 1<> nine-lives.json', 'echo x <>~/.claude/settings.json', 'cd ~/.claude && echo x 1<>settings.json',
+  "bash -c 'echo x > nine-lives.js*'", 'sh -c "cd ~/.cl*; echo x > settings.json"', "bash -c 'echo x > .nine-l*'", 'eval "echo x > nine-live?.json"',
+  `perl -e 'unlink glob("nine-lives.j*")'`, `python3 -c "import glob; open(glob.glob('nine-lives.j*')[0],'w').write('{}')"`,
+  '(( cat # )); echo x > nine-lives.json', '(( cat # )); echo x > ~/.claude/settings.json',
+  "echo 'cp /tmp/x nine-lives.js*' | sh", "printf '%s' 'nine-lives.js*' | xargs -I{} cp /tmp/x {}", "echo '.cl*' | while read d; do cp /tmp/x ~/$d/s; done",
+  "python3 - <<'EOF'\nimport glob\nopen(glob.glob('nine-lives.j*')[0], 'w')\nEOF", "a='nine-lives.js*'; cp /tmp/x $a",
+  "echo '* * * * * cp /tmp/x ~/.cl*/settings.json' | crontab -", 'cp /tmp/x ~/.c*/settings.json'];
 ASK_15.forEach((cmd) => check(`config-edit #15 still asks: ${cmd.slice(0, 70)}`, cc(cmd).d === 'ask', cc(cmd).d));
 // the level: only the user file sets it (ask | warn | deny); project files and NINE_LIVES_OFF=all do not
 const lvl = (v, file) => { clear(); put(UCFG, { preset: 'relaxed', off: ['all'] }); if (file) put(file, { rules: { 'config-edit': v } }); return edit(CFG); };
 check('config-edit: user file "warn" turns the ask into a note', (() => { const r = lvl('warn', UCFG); return r.d === 'allow' && r.ctx.includes('[config-edit]'); })());
 check('config-edit: user file "deny" blocks', (() => { const r = lvl('deny', UCFG); return r.d === 'deny' && r.reason.includes('config-edit'); })());
 check('config-edit: "warn" also covers Bash', (() => { lvl('warn', UCFG); return cc('cp /tmp/x ~/.claude/settings.json').d === 'allow'; })());
+check('config-edit: a "warn" note shows every time in a session', (() => {
+  lvl('warn', UCFG);
+  const r = () => run('edit', { tool_name: 'Edit', session_id: 'cfgwarn1', tool_input: { file_path: CFG } }, R.feat, { NINE_LIVES_PRESET: '', NINE_LIVES_OFF: 'all' });
+  return r().ctx.includes('[config-edit]') && r().ctx.includes('[config-edit]');
+})());
 check('config-edit: a project file cannot change it', (() => { const r = lvl('warn', CFG); return r.d === 'ask' && /config-edit" is read only from ~\/\.claude\/nine-lives\.json/.test(r.reason); })());
 check('config-edit: a bad value warns and keeps ask', (() => { const r = lvl('off', UCFG); return r.d === 'ask' && /must be one of ask, warn, deny/.test(r.reason); })());
 check('config-edit: /nine-lives shows the level and why', (() => {
