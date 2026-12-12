@@ -44,7 +44,13 @@ const R = {
   envf: repo('envf', 'feature-x'),
   ok: repo('ok', 'feature-x'),
   staged: repo('staged', 'feature-x'),
+  sub: repo('sub', 'feature-x'),
 };
+// sub/c.txt dirty, sub/d.txt clean, a.txt at the top clean: a cd decides which file a path names
+fs.mkdirSync(path.join(R.sub, 'sub'));
+['c.txt', 'd.txt'].forEach((f) => fs.writeFileSync(path.join(R.sub, 'sub', f), 'one\n'));
+g(R.sub, 'add', 'sub'); g(R.sub, 'commit', '-q', '-m', 'sub');
+fs.writeFileSync(path.join(R.sub, 'sub', 'c.txt'), 'changed\n');
 fs.writeFileSync(path.join(R.staged, 'a.txt'), 'staged\n'); g(R.staged, 'add', 'a.txt'); // staged only, worktree = index
 fs.writeFileSync(path.join(R.dirty, 'b.txt'), 'clean\n'); g(R.dirty, 'add', 'b.txt'); g(R.dirty, 'commit', '-q', '-m', 'b');
 fs.writeFileSync(path.join(R.dirty, 'a.txt'), 'changed\n');
@@ -121,6 +127,46 @@ const BLOCK = [
   ['git -C dir restore dirty file', `git -C ${R.dirty} restore a.txt`],
   ['git checkout HEAD file overwrites staged work', 'git checkout HEAD a.txt', 'staged'],
   ['git restore --staged --worktree on staged work', 'git restore --staged --worktree a.txt', 'staged'],
+  // 0.4.1: a cd earlier in the command moves the paths; an unknown cd counts as dirty
+  ['cd then restore dirty file', 'cd sub && git restore c.txt', 'sub'],
+  ['cd then checkout dirty file', 'cd sub && git checkout c.txt', 'sub'],
+  ['cd; checkout -- dirty file', 'cd sub; git checkout -- c.txt', 'sub'],
+  ['cd absolute then restore', `cd ${path.join(R.sub, 'sub')} && git restore c.txt`, 'feat'],
+  ['builtin cd then restore', 'builtin cd sub && git restore c.txt', 'sub'],
+  ['bash -c with cd then restore', 'bash -c "cd sub && git restore c.txt"', 'sub'],
+  ['cd into a subshell, restore in it', '(cd sub && git restore c.txt)', 'sub'],
+  ['cd to a variable then restore', 'cd "$D" && git restore c.txt', 'sub'],
+  ['cd - then checkout a file', 'cd sub; cd -; git checkout -- a.txt', 'sub'],
+  ['cd to a variable then worktree remove --force', 'cd "$D" && git worktree remove --force wt', 'sub'],
+  ['restore --pathspec-from-file dirty', 'git restore --pathspec-from-file=list.txt', 'dirty'],
+  ['restore --pathspec-from-file value apart', 'git restore --pathspec-from-file list.txt', 'dirty'],
+  ['checkout --pathspec-from-file dirty', 'git checkout --pathspec-from-file=list.txt', 'dirty'],
+  ['checkout HEAD --pathspec-from-file dirty', 'git checkout HEAD --pathspec-from-file=list.txt', 'dirty'],
+  ['cd / then rm -rf a relative path', 'cd / && rm -rf home'],
+  ['cd ~ then rm -rf', 'cd ~; rm -rf projects'],
+  ['cd .. then rm -rf the project', 'cd .. && rm -rf proj'],
+  ['subshell cd does not hide a later rm', 'cd /; (cd /tmp/x); rm -rf home'],
+  ['cd to a variable then rm -rf relative', 'cd "$D" && rm -rf build'],
+  ['rm -rf ~user', 'rm -rf ~root'],
+  // review of 0.4.1: a cd behind a keyword, a group or a wrapper, and env -C / sudo -D
+  ['if/then cd then rm', 'if true; then cd /; rm -rf home; fi'],
+  ['{ cd; rm }', '{ cd /; rm -rf home; }'],
+  ['while/do cd then rm', 'while true; do cd /; rm -rf home; done'],
+  ['! cd then rm', '! cd /; rm -rf home'],
+  ['time cd then rm', 'time cd /; rm -rf home'],
+  ['env -C then rm', 'env -C / rm -rf home'],
+  ['env --chdir= then rm', 'env --chdir=/ rm -rf home'],
+  ['env --chdir then rm', 'env --chdir / rm -rf home'],
+  ['sudo -D then rm', 'sudo -D / rm -rf home'],
+  ['sudo -nD then rm', 'sudo -nD / rm -rf home'],
+  ['env -iC/ then rm', 'env -iC/ rm -rf home'],
+  ['time -p cd then rm', 'time -p cd /; rm -rf home'],
+  ['time -p rm', 'time -p rm -rf /usr'],
+  ['if/then cd then restore', 'if true; then cd sub; git restore c.txt; fi', 'sub'],
+  ['cd then command git restore', 'cd sub && command git restore c.txt', 'sub'],
+  ['cd then env git restore', 'cd sub && env git restore c.txt', 'sub'],
+  ['cd then git -C . restore', 'cd sub && git -C . restore c.txt', 'sub'],
+  ['env -C then git restore', 'env -C sub git restore c.txt', 'sub'],
   ['rm -rf root', 'rm -rf /'],
   ['rm -rf /*', 'rm -rf /*'],
   ['rm -rf home', 'rm -rf ~'],
@@ -217,6 +263,14 @@ const ALLOW = [
   ['git restore of a staged-only file (worktree = index)', 'git restore a.txt', 'staged'],
   ['git checkout -- of a staged-only file', 'git checkout -- a.txt', 'staged'],
   ['git checkout . with only staged work', 'git checkout .', 'staged'],
+  ['cd then restore a clean file', 'cd sub && git restore d.txt', 'sub'],
+  ['cd then checkout a branch', 'cd sub && git checkout main', 'sub'],
+  ['restore a clean top file while sub/c.txt is dirty', 'git restore a.txt', 'sub'],
+  ['restore --pathspec-from-file in a clean tree', 'git restore --pathspec-from-file=list.txt'],
+  ['cd then rm -rf inside the project', 'cd sub && rm -rf build', 'sub'],
+  ['env -C then restore a clean file', 'env -C sub git restore d.txt', 'sub'],
+  ['env -C with a plain command', 'env -C sub ls', 'sub'],
+  ['cd to a variable then rm -rf an absolute project path', `cd "$D" && rm -rf ${path.join(R.sub, 'build')}`, 'sub'],
   ['git stash', 'git stash'],
   ['git rebase on feature', 'git rebase main'],
   ['grep src', 'grep foo src/'],
@@ -331,6 +385,13 @@ const rmo = (cmd) => run('bash', { tool_name: 'Bash', tool_input: { command: cmd
 ['rm -rf /tmp/claude-1000/job-x', 'rm -r /tmp/sa-scratch', 'rm -rf $TMPDIR/x', 'rm -rf ${TMPDIR}/x', `rm -rf ${TD}/x`].forEach((cmd) => check(`temp dir delete allowed: ${cmd}`, rmo(cmd) === 'allow', rmo(cmd)));
 check('temp dir glob of Claude\'s own folders allowed: rm -rf /tmp/claude-*', rmo('rm -rf /tmp/claude-*') === 'allow' && rmo('rm -rf /tmp/claude-1000/job-*') === 'allow');
 ['rm -rf /tmp/tmux-*', 'rm -rf /tmp/sy*', 'rm -rf /tmp/*/x', 'rm -rf /tmp/.X11-*', 'rm -rf /tmp/claude-*/../*', 'rm -rf /tmp','rm -rf $TMPDIR', 'rm -rf $TMPDIRX/a', 'rm -rf /tmp/../etc', 'rm -rf /var/tmpx', 'rm -rf /tmp/*', 'rm -rf /tmp/.*', 'rm -rf $TMPDIR/*', 'rm -rf /tmp/?*'].forEach((cmd) => check(`temp dir itself / lookalikes still blocked: ${cmd}`, rmo(cmd) === 'deny', rmo(cmd)));
+// 0.4.1: bash expands an unset or empty $TMPDIR to "", so $TMPDIR/home is /home
+const rmu = (cmd, v) => run('bash', { tool_name: 'Bash', tool_input: { command: cmd } }, outside, { CLAUDE_PROJECT_DIR: outside, TMPDIR: v }).d;
+[undefined, ''].forEach((v) => ['rm -rf $TMPDIR/home', 'rm -rf ${TMPDIR}/etc', 'rm -rf $TMPDIR'].forEach((cmd) =>
+  check(`TMPDIR ${v === undefined ? 'unset' : 'empty'}: ${cmd} denied`, rmu(cmd, v) === 'deny', rmu(cmd, v))));
+check('TMPDIR=/ does not make every path a temp path', rmu('rm -rf /etc/x', '/') === 'deny' && rmu('rm -rf /tmp/sa-x', '/') === 'allow');
+check('cd into /tmp then rm -rf a temp folder allowed', rmo('cd /tmp && rm -rf sa-scratch') === 'allow');
+check('cd into /tmp does not allow rm -rf of /tmp itself', rmo('cd /tmp && rm -rf .') === 'deny');
 
 // Off switches
 check('NINE_LIVES_OFF=force-push allows -f', run('bash', { tool_name: 'Bash', tool_input: { command: 'git push -f origin feature-x' } }, R.feat, { NINE_LIVES_OFF: 'force-push' }).d === 'allow');
