@@ -763,11 +763,20 @@ function makeGuard(cwd) {
       }
       if (!WRAPPERS.has(b)) break;
       w.shift();
-      while (w.length && w[0].startsWith('-')) { const o = w.shift(); if (WRAPPER_OPT_WITH_VALUE.has(o) && b !== 'xargs' && w.length) w.shift(); }
+      const dopt = b === 'env' ? '-C' : b === 'sudo' ? '-D' : ''; // env -C dir / sudo -D dir: this command runs in dir
+      while (w.length && w[0].startsWith('-')) {
+        const o = w.shift(); let d;
+        if (dopt && (o === dopt || o === '--chdir')) d = w.shift() || '';
+        else if (dopt && o.startsWith('--chdir=')) d = o.slice(8);
+        else if (dopt && o.startsWith(dopt)) d = o.slice(2);
+        else if (WRAPPER_OPT_WITH_VALUE.has(o) && b !== 'xargs' && w.length) w.shift();
+        if (d !== undefined) { ctx = { cwd: ctx.cwd, dirs: ctx.dirs.slice(), lost: ctx.lost }; cdTo(['cd', d], ctx); }
+      }
       if (b === 'timeout' && w.length) w.shift(); // the duration
     }
     const cmd = path.basename(w[0]);
     const args = w.slice(1);
+    if (/^(cd|pushd|popd)$/.test(cmd)) { cdTo([cmd, ...args], ctx); return; }
     if (SHELLS.has(cmd)) {
       const k = args.findIndex((a) => /^-[a-z]*c[a-z]*$/.test(a));
       if (k >= 0 && args[k + 1] !== undefined) analyzeString(args[k + 1], ctx, depth + 1);
@@ -811,16 +820,14 @@ function makeGuard(cwd) {
     if (depth > 5) return;
     const { segs, subs } = split(stripHeredocs(src));
     const c = { cwd: ctx.cwd, dirs: (ctx.dirs || [ctx.cwd]).slice(), lost: !!ctx.lost };
-    segs.forEach((s) => { cdTo(s, c); analyzeSeg(s, c, depth); });
+    segs.forEach((s) => analyzeSeg(s, c, depth)); // a cd in one segment moves the next ones (cdTo)
     subs.forEach((s) => analyzeString(s, c, depth + 1));
   }
   // A cd moves later commands to another folder. A subshell "(cd x; ...)" undoes it, so every folder seen counts
   // (dirs, worst case), and a cd the guard cannot follow (cd $X, cd -, popd) makes the folder unknown (lost).
   // shortcut: CDPATH is ignored, upgrade if agents start setting it.
-  function cdTo(words, c) {
-    let w = words.filter((x, k) => k > 0 || !/^[A-Za-z_]\w*=/.test(x));
-    while (/^(builtin|command)$/.test(w[0] || '')) w = w.slice(1);
-    if (!/^(cd|pushd|popd)$/.test(w[0] || '')) return;
+  // words = [cd|pushd|popd, ...args], after analyzeSeg0 took off VAR=x, keywords (if, then, {, !) and wrappers
+  function cdTo(w, c) {
     const a = w.slice(1).filter((x) => !/^-[LPe@]+$/.test(x) && x !== '--');
     let t = a[0];
     if (w[0] === 'popd' || (w[0] === 'pushd' && (t === undefined || /^[+-]\d/.test(t))) || t === '-'
