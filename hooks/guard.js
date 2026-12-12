@@ -768,8 +768,8 @@ function makeGuard(cwd) {
         const o = w.shift(); let d;
         if (dopt && (o === dopt || o === '--chdir')) d = w.shift() || '';
         else if (dopt && o.startsWith('--chdir=')) d = o.slice(8);
-        else if (dopt && o.startsWith(dopt)) d = o.slice(2);
-        else if (WRAPPER_OPT_WITH_VALUE.has(o) && b !== 'xargs' && w.length) w.shift();
+        else if (dopt && /^-[a-zA-Z]/.test(o) && !o.startsWith('--') && o.includes(dopt[1])) d = o.slice(o.indexOf(dopt[1]) + 1) || w.shift() || ''; // -C/, -nD /
+        else if (WRAPPER_OPT_WITH_VALUE.has(o) && !/^(xargs|time)$/.test(b) && w.length) w.shift(); // time -p takes no value
         if (d !== undefined) { ctx = { cwd: ctx.cwd, dirs: ctx.dirs.slice(), lost: ctx.lost }; cdTo(['cd', d], ctx); }
       }
       if (b === 'timeout' && w.length) w.shift(); // the duration
