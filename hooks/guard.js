@@ -938,42 +938,49 @@ function makeGuard(cwd) {
       const parts = w.replace(/\{[^{}]*\}/g, '*').split('/');
       return /[*?[]/.test(w) && (globCan(parts.pop(), [...CFG_NAMES, '.claude']) || parts.some((c) => /^[.[]/.test(c) && /[*?[]/.test(c) && globCan(c, ['.claude'])));
     };
-    // A quoted * ? [ is plain text (grep ".*", JSON "[1]") for commands that never expand it themselves. It counts in
-    // any other command (bash -c, python -c, find -name, git pathspecs), in x=value (a later $x expands it), and in
-    // text that echo/printf/cat/a heredoc feed to a command running code from stdin (echo '..' | sh, xargs, read).
-    // shortcut: unknown commands count as expanding; add a command to QUOTE_INERT when a false ask shows up.
-    const QUOTE_INERT = new Set([...READONLY, 'gh', 'curl', 'sort', 'uniq', 'tr', 'printf', 'tee', 'cp', 'mv', 'mkdir', 'touch', 'chmod', 'date',
-      'sleep', 'true', 'false', 'sed', 'crontab']);
-    QUOTE_INERT.delete('rg'); // rg -g / --pre
+    // A quoted * ? [ is plain text (grep ".*", JSON "[1]") only while no command in the line can run code: then nothing
+    // can expand it later. As soon as one command can (sh, env, sudo, awk, python, curl, an unknown program), every
+    // quoted word that can reach stdout or a script counts, and so does every heredoc body (echo '..' | sh,
+    // cat > s.sh <<EOF .. EOF; sh s.sh). Quoted words in x=value and for-lists always count (a later $x expands them).
+    // shortcut: unknown commands count as running code; add a command to NO_CODE when a false ask shows up.
+    const NO_CODE = new Set([...READONLY, 'gh', 'sort', 'uniq', 'tr', 'printf', 'tee', 'cp', 'mv', 'mkdir', 'touch', 'chmod', 'date', 'sleep',
+      'true', 'false', 'sed', 'jq', 'crontab', 'for']);
+    NO_CODE.delete('rg'); // rg --pre runs a program
+    // these never copy their own arguments to stdout, so their quoted patterns cannot become someone's code
+    const NO_ECHO = new Set(['grep', 'egrep', 'fgrep', 'cut', 'sort', 'uniq', 'tr', 'tee', 'cp', 'mv', 'mkdir', 'touch', 'chmod', 'test', '[', 'cd',
+      'true', 'false', 'sleep', 'pwd']);
     const KEYWORDS = /^(!|\{|\}|if|then|else|elif|fi|do|done|while|until|time)$/;
-    const cmd0 = (s) => s.find((x) => !KEYWORDS.test(x)) || ''; // "while read x" -> read
-    const inert = (s) => QUOTE_INERT.has(s[0]) && !(s[0] === 'sed' && s.some((a) => /(^|[^A-Za-z])e([^A-Za-z]|$)/.test(a))); // sed "e" runs a shell
-    const INTERP = /^(bash|sh|zsh|dash|ksh|python[\d.]*|perl|ruby|node|php)$/;
-    const stdinCode = (s) => {
-      s = s.slice(Math.max(0, s.indexOf(cmd0(s))));
-      const b = path.basename(s[0] || '');
-      if (/^(xargs|read|mapfile|readarray|at|batch|ssh|source|\.|eval)$/.test(b)) return true; // input becomes code or unquoted words
-      if (b === 'crontab') return s.slice(1).some((a) => !a.startsWith('-') || a === '-'); // installs a schedule; -l only lists
-      return INTERP.test(b) && !s.slice(1).some((a) => /^-[a-zA-Z]*[ce]$|^--eval/.test(a) || !a.startsWith('-')); // no -c code, no script
+    const cmd0 = (s) => s.find((x) => !KEYWORDS.test(x)) || ''; // "do printf x" -> printf
+    // sed runs a shell with the e command or the e flag of s///; gh alias/extension run programs; crontab installs a schedule
+    const sedExec = (s) => s.some((a) => /(^|[;{}\n])\s*[\d$,/]*\s*e(\s|;|$)/.test(a) || /(^|[;\n{])[^;\n{]*?s([^\w\s\\])(?:\\.|(?!\2)[^\\])*\2(?:\\.|(?!\2)[^\\])*\2[a-zA-Z\d]*e/.test(a));
+    const noCode = (s) => {
+      const c = cmd0(s);
+      if (!c || s.every((x) => KEYWORDS.test(x) || /^[A-Za-z_]\w*=/.test(x))) return true;
+      if (!NO_CODE.has(c)) return false;
+      if (c === 'sed') return !sedExec(s);
+      if (c === 'gh') return !/^(alias|extension|ext)$/.test(s[s.indexOf(c) + 1] || '');
+      if (c === 'crontab') return s.slice(s.indexOf(c) + 1).every((a) => a === '-l'); // only lists
+      return true;
     };
     const parts = []; // split() of the command and of every $(...) in it
     const collect = (s, depth) => { if (depth > 5) return; const p = split(s); parts.push(p); p.subs.forEach((x) => collect(x, depth + 1)); };
     collect(scan.ok ? scan.code : src, 0);
     const allSegs = parts.flatMap((p) => p.segs);
-    const fedToCode = !scan.ok || allSegs.some(stdinCode);
-    // crontab lines start with 5 time fields (* * * * *); they are not globs
-    const cronless = (w) => (allSegs.some((s) => s[0] === 'crontab') ? w.replace(/(^|\s)(?:[*\d][*\d,/-]*\s+){5}/g, '$1') : w);
-    const counts = (s, k) => s.g[k] || !inert(s) || /^[A-Za-z_]\w*=/.test(s[k]) || (fedToCode && /^(echo|printf|cat)$/.test(s[0]));
+    const runsCode = !scan.ok || !allSegs.every(noCode);
+    const cronInstall = allSegs.some((s) => cmd0(s) === 'crontab' && !noCode(s));
+    const counts = (s, k) => s.g[k] || /^[A-Za-z_]\w*=/.test(s[k]) || cmd0(s) === 'for' || !noCode(s) || (runsCode && !NO_ECHO.has(cmd0(s)));
+    // crontab lines start with 5 time fields (* * * * *); in echo/printf text for crontab they are not globs
+    const cronless = (s, w) => (cronInstall && /^(echo|printf)$/.test(cmd0(s)) ? w.replace(/^\s*(?:[*\d][*\d,/-]*\s+){5}/, '') : w);
     // the words inside a quoted code string: x=, quotes and backslashes off ("glob('nine-lives.j*')" -> nine-lives.j*)
-    const inner = (w) => words(cronless(w).replace(/^[A-Za-z_]\w*=/, '').replace(/['"\\]/g, ' '));
-    const globHit = parts.some((p) => p.outs.some((w, k) => p.outs.g[k] && globTok(w)) || p.segs.some((s) => s.some((w, k) => counts(s, k) && inner(w).some(globTok))))
-      || (scan.ok && fedToCode && scan.bodies.some((b) => words(b.text.replace(/['"\\]/g, '')).some(globTok)));
+    const inner = (w) => words(w.replace(/^[A-Za-z_]\w*=/, '').replace(/['"\\]/g, ' '));
+    const globHit = parts.some((p) => p.outs.some((w, k) => p.outs.g[k] && globTok(w)) || p.segs.some((s) => s.some((w, k) => counts(s, k) && inner(cronless(s, w)).some(globTok))))
+      || (scan.ok && runsCode && scan.bodies.some((b) => words(b.text.replace(/['"\\]/g, ' ')).some(globTok)));
     // a .claude folder itself, its settings/hooks/plugins, or a path in it the text does not fully show ($x, *, .., {a,b})
     const claudeTok = (w) => {
       const k = w.lastIndexOf('.claude'); if (k < 0) return false;
       const rest = w.slice(k + 7);
-      if (rest && rest[0] !== '/') return /^[$`{*?[]/.test(rest);
-      return /[$`{*?[]|\.\./.test(rest) || path.posix.normalize('/' + rest) === '/' || CLAUDE_CFG.test('.claude' + rest);
+      if (rest && rest[0] !== '/') return /^[$`{*?[#]/.test(rest);
+      return /[$`{*?[#]|\.\./.test(rest) || path.posix.normalize('/' + rest) === '/' || CLAUDE_CFG.test('.claude' + rest);
     };
     const inClaude = /(^|\/)\.claude(\/|$)/.test(cwd) && toks.some((w) => /(^|\/)(settings[^/]*\.json|hooks|plugins)(\/|$)|\.\./i.test(w) || /[*?[]/.test(w));
     // "lives" + "json" in any order also catches names built from pieces (${a}e-lives.json, nin{e}-lives.json, $(echo ne)-lives.json).

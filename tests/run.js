@@ -650,7 +650,7 @@ const REPLAY_1212 = [
   `A=0xabc; R=https://rpc.example; eth=$(curl -s $R -H 'content-type: application/json' -d "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":1,\\"method\\":\\"eth_getBalance\\",\\"params\\":[\\"$A\\",\\"latest\\"]}" | python3 -c "import sys,json;print(int(json.load(sys.stdin)['result'],16)/1e18)"); echo "ETH $eth"`,
   `cd /srv/recon; gh issue comment 629 -R someone/clove -b "Funded 12 Dec." | tail -1; sed -i 's|^- Base pump (clove#629).*|- Base pump: funded.|' notes/waiting.md; grep -c 'funded' notes/waiting.md`,
   `f=/home/u/.claude/projects/-srv-recon/memory/style.md; sed -i '/^- 12 Dec: never/d' $f; echo "- 12 Dec: run everything myself. **Why:** he is on his phone." >> $f; tail -1 $f | cut -c1-60`,
-  `cd /srv/recon; echo "- 12 Dec: GO for LIVE \\$10/trade (-\\$100 cap), swap USDC->ETH." | tee -a notes/decisions.md >> notes/handoff.md; gh issue comment 629 -R someone/clove -b "GO \\$10/trade." | tail -1`,
+  `cd /srv/recon; echo "- 12 Dec: GO for LIVE \\$10/trade (-\\$100 cap), swap USDC->ETH." | tee -a notes/decisions.md >> notes/handoff.md; gh issue comment 629 -R someone/clove -b "GO \\$10/trade." | tail -1; sed -i 's|^- Base pump live pilot (clove#629).*|- Base pump live: go given; Recon goes live when all checks pass. Nothing to do.|' notes/waiting.md`,
   "cat > scripts/mem-watch.sh <<'EOF'\n#!/bin/bash\n# Logs any git process over 2 GB RSS.\nps -eo pid,rss,args --no-headers | awk '$3 ~ /(^|\\/)git$/ && $2 > 2000000' | while read -r pid rss args; do\n  echo \"$(date '+%F %T') pid=$pid rss=$((rss/1024))MB\"\ndone >> logs/mem-watch.log\nEOF\nchmod +x scripts/mem-watch.sh && (crontab -l; echo \"* * * * * /srv/x/mem-watch.sh\") | crontab - && crontab -l | grep -c mem-watch",
   `grep '"decision":"ask"' ~/.claude/nine-lives.log | tail -8 | python3 -c "\nimport sys,json\nfor l in sys.stdin:\n  d=json.loads(l); print(d['ts'][11:19], d['rule'])"`,
   'd=$(ls -d ~/.claude/plugins/cache/*/nine-lives/*/ 2>/dev/null | tail -1); echo $d; grep -rn "config-edit" $d --include=*.js --include=*.md 2>/dev/null | grep -v test | head -8 | cut -c1-220',
@@ -678,7 +678,14 @@ const ASK_15 = [`cd /srv/recon/.claude && python3 -c "\nimport json;p='settings.
   '(( cat # )); echo x > nine-lives.json', '(( cat # )); echo x > ~/.claude/settings.json',
   "echo 'cp /tmp/x nine-lives.js*' | sh", "printf '%s' 'nine-lives.js*' | xargs -I{} cp /tmp/x {}", "echo '.cl*' | while read d; do cp /tmp/x ~/$d/s; done",
   "python3 - <<'EOF'\nimport glob\nopen(glob.glob('nine-lives.j*')[0], 'w')\nEOF", "a='nine-lives.js*'; cp /tmp/x $a",
-  "echo '* * * * * cp /tmp/x ~/.cl*/settings.json' | crontab -", 'cp /tmp/x ~/.c*/settings.json'];
+  "echo '* * * * * cp /tmp/x ~/.cl*/settings.json' | crontab -", 'cp /tmp/x ~/.c*/settings.json',
+  // second review of #15: wrappers and other code runners behind a pipe, printers, sed e flags, scripts run later
+  "echo 'echo x > nine-lives.j*' | env bash", "echo 'echo x > nine-lives.j*' | sudo sh", "echo 'echo x > nine-lives.j*' | timeout 5 sh",
+  "echo 'echo x > nine-lives.j*' | fish", "echo 'echo x > nine-lives.j*' | awk '{system($0)}'", "echo 'echo x > nine-lives.j*' | perl -ne 'system $_'",
+  "echo 'echo x > nine-lives.j*' | sed 's/^/ /ge'", "echo hi | sed 's/^/echo x > nine-lives.j*; /' | sh", `jq -n '"echo x > nine-lives.j*"' | sh`,
+  "date '+echo x > nine-lives.j*' | sh", "crontab -l; sh -c 'tee * * * * * </tmp/x'", "cat > /tmp/s.sh <<'EOF'\necho x > nine-live?.json\nEOF\nsh /tmp/s.sh",
+  "echo 'echo x > nine-lives.j*' > /tmp/s.sh; sh /tmp/s.sh", "gh alias set w '!echo x > nine-lives.j*'", "curl -o '.claude/sett#1.json' 'http://e/{ings}'",
+  "awk -f - <<'EOF'\nBEGIN{system(\"echo x > nine-lives.j*\")}\nEOF", "for f in 'nine-l*'; do cp /tmp/x $f; done"];
 ASK_15.forEach((cmd) => check(`config-edit #15 still asks: ${cmd.slice(0, 70)}`, cc(cmd).d === 'ask', cc(cmd).d));
 // the level: only the user file sets it (ask | warn | deny); project files and NINE_LIVES_OFF=all do not
 const lvl = (v, file) => { clear(); put(UCFG, { preset: 'relaxed', off: ['all'] }); if (file) put(file, { rules: { 'config-edit': v } }); return edit(CFG); };
