@@ -548,7 +548,7 @@ clear();
 put(UCFG, { preset: 'relaxed', off: ['all'] });
 const edit = (file, tool) => run('edit', { tool_name: tool || 'Edit', tool_input: { file_path: file } }, R.feat, { NINE_LIVES_PRESET: '', NINE_LIVES_OFF: 'all' });
 const EDITS = [CFG, path.join(R.feat, '.nine-lives.json'), UCFG, path.join(R.feat, 'sub', '..', '.claude', 'nine-lives.json'), 'other/dir/nine-lives.json'];
-EDITS.forEach((f) => ['Edit', 'Write', 'MultiEdit'].forEach((t) => { const r = edit(f, t); check(`config edit asks: ${t} ${path.basename(f)}`, r.d === 'ask' && r.reason.includes('config-edit') && r.reason.includes('cannot be switched off'), r.d); }));
+EDITS.forEach((f) => ['Edit', 'Write', 'MultiEdit'].forEach((t) => { const r = edit(f, t); check(`config edit asks: ${t} ${path.basename(f)}`, r.d === 'ask' && r.reason.includes('config-edit') && r.reason.includes('A project file cannot'), r.d); }));
 check('edit of another file is not asked', edit(path.join(R.feat, 'src', 'a.js')).d === 'allow' && edit(path.join(R.feat, '.claude', 'settings.json')).d === 'allow');
 fs.mkdirSync(path.join(R.feat, 'lnk'), { recursive: true });
 fs.rmSync(path.join(R.feat, 'lnk', 'x.json'), { force: true });
@@ -563,7 +563,6 @@ const BASH_ASK = ['echo {} > .claude/nine-lives.json', 'echo "{}" >> ~/.claude/n
   'rm -rf .claude', 'mv .claude /tmp/old', 'cat x > $(echo .claude/nine-lives.json)', 'git checkout -- .claude/nine-lives.json', 'ln -sf /tmp/x .claude/nine-lives.json',
   'cat /tmp/x > .claude/*.json', 'truncate -s 0 .claude/nine-lives.json', 'dd if=/tmp/x of=.claude/nine-lives.json', 'install -m 644 /tmp/x .claude/nine-lives.json',
   'node "/p/hooks/guard.js" config forget force-push', 'cat .claude/nine-lives.json; rm .claude/nine-lives.json', 'perl -pi -e "s/ask/off/" .claude/nine-lives.json',
-  'cat .claude/nine-lives.json > /tmp/y',
   // names built at runtime (review finding)
   'a=nin; echo x > .claude/${a}e-lives.json', 'a=.ni; echo x > ${a}ne-lives.json', 'echo x > .claude/nin{e}-lives.json', 'echo x > .claude/ni$(echo ne)-lives.json',
   'f=.claude/n; echo x > ${f}ine-lives.json', 'printf x | dd of=.claude/$(printf nin)e-lives.json', 'cd .claude; echo x > ni$(echo ne)-lives.json',
@@ -597,7 +596,7 @@ check('edit with other tool shapes asks (path, edits[], upper case)', ['path', '
   && run('edit', { tool_name: 'Write', tool_input: { file_path: path.join(R.feat, '.claude', 'NINE-LIVES.json') } }, R.feat).d === 'ask');
 BASH_ASK.forEach((cmd) => { const r = cc(cmd); check(`bash config write asks: ${cmd}`, r.d === 'ask' && r.reason.includes('config-edit'), r.d); });
 ['cat .claude/nine-lives.json', 'ls -l .claude/nine-lives.json', 'grep rules .claude/nine-lives.json', 'git status', 'ls .claude', 'cat .claude/nine-lives.json 2>/dev/null',
-  'git diff .claude/nine-lives.json', 'git show HEAD:.claude/nine-lives.json', 'git add src/a.js .claude/settings.json'].forEach((cmd) => check(`bash reading config does not ask: ${cmd}`, cc(cmd).d === 'allow', cc(cmd).d));
+  'git diff .claude/nine-lives.json', 'git show HEAD:.claude/nine-lives.json', 'git add src/a.js .claude/settings.json', 'cat .claude/nine-lives.json > /tmp/y'].forEach((cmd) => check(`bash reading config does not ask: ${cmd}`, cc(cmd).d === 'allow', cc(cmd).d));
 // the real false asks from 11-12 Dec (~/.claude/nine-lives.log); all were denied in unattended runs
 const REAL_FALSE = ['gh pr view 10 -R Cikle/nine-lives --json state,mergeCommit -q .state',
   'gh issue list -R Cikle/nine-lives --state all --json number,title,state',
@@ -641,6 +640,50 @@ check('config-edit: listing globs pass, writing through any glob asks', cc('find
 check('config-edit: >&2 and 2>/dev/null still read-only', cc('cat .claude/nine-lives.json >&2').d === 'allow' && cc('ls .claude 2>/dev/null; find . -name "*.sh" 2>&1').d === 'allow');
 // second review (12 Dec): a symlink made in the same command, with .claude hidden in a brace list
 ['ln -s ~/.{claude,zz}; echo x | tee ~/.zz/nine-lives.js?n', 'ln -s ./.{claude,zz}; tee ./.zz/nine-lives.js?n < /tmp/x'].forEach((cmd) => check(`config-edit still asks: ${cmd}`, cc(cmd).d === 'ask'));
+// nine-lives#15: the 12 Dec asks from ~/.claude/nine-lives.log (shortened, same shapes). None can write a config target.
+const REPLAY_1212 = [
+  "python3 - <<'EOF'\np='scripts/reset.sh'; s=open(p).read()\nfn='''# Full restart: a running claude never loads new plugins (nine-lives ran\n# unguarded). /exit, then start again.\nrestart_rc() {\n  for i in $(seq 60); do sleep 2; [ \"$(tmux display -p -t rc '#{pane_current_command}')\" = bash ] && break; done\n}'''\nopen(p,'w').write(s.replace('x', fn))\nEOF\nbash -n scripts/reset.sh && grep -n \"restart\\|case\" scripts/reset.sh",
+  'f=$(ls -t logs/recon-*.log | head -1); grep -iE "^\\| *[a-z.]+ *\\|.*\\|" $f | tail -14; crontab -l | grep -v "job-x" | crontab - && crontab -l | grep -c triage',
+  'cd /srv/x/services 2>/dev/null && grep -rhoE "[A-Z_]*(RPC|BASE)[A-Z_]*(URL|RPC|WS)[A-Z_]*" --include=*.py --include=*.ts . 2>/dev/null | sort | uniq -c | sort -rn | head -15; grep -rlE "flashblock|preconf" . 2>/dev/null | head',
+  `cd /tmp; for u in https://mainnet.base.org https://base.drpc.org; do printf "%s " $u; curl -s -m 8 -o /dev/null -w "%{http_code} %{time_total}\\n" -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' $u; done`,
+  `curl -s -m 8 -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["pending",false]}' https://mainnet.base.org | grep -oE '"(number|timestamp)":"[^"]*"'`,
+  `A=0xabc; R=https://rpc.example; eth=$(curl -s $R -H 'content-type: application/json' -d "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":1,\\"method\\":\\"eth_getBalance\\",\\"params\\":[\\"$A\\",\\"latest\\"]}" | python3 -c "import sys,json;print(int(json.load(sys.stdin)['result'],16)/1e18)"); echo "ETH $eth"`,
+  `cd /srv/recon; gh issue comment 629 -R someone/clove -b "Funded 12 Dec." | tail -1; sed -i 's|^- Base pump (clove#629).*|- Base pump: funded.|' notes/waiting.md; grep -c 'funded' notes/waiting.md`,
+  `f=/home/u/.claude/projects/-srv-recon/memory/style.md; sed -i '/^- 12 Dec: never/d' $f; echo "- 12 Dec: run everything myself. **Why:** he is on his phone." >> $f; tail -1 $f | cut -c1-60`,
+  `cd /srv/recon; echo "- 12 Dec: GO for LIVE \\$10/trade (-\\$100 cap), swap USDC->ETH." | tee -a notes/decisions.md >> notes/handoff.md; gh issue comment 629 -R someone/clove -b "GO \\$10/trade." | tail -1`,
+  "cat > scripts/mem-watch.sh <<'EOF'\n#!/bin/bash\n# Logs any git process over 2 GB RSS.\nps -eo pid,rss,args --no-headers | awk '$3 ~ /(^|\\/)git$/ && $2 > 2000000' | while read -r pid rss args; do\n  echo \"$(date '+%F %T') pid=$pid rss=$((rss/1024))MB\"\ndone >> logs/mem-watch.log\nEOF\nchmod +x scripts/mem-watch.sh && (crontab -l; echo \"* * * * * /srv/x/mem-watch.sh\") | crontab - && crontab -l | grep -c mem-watch",
+  `grep '"decision":"ask"' ~/.claude/nine-lives.log | tail -8 | python3 -c "\nimport sys,json\nfor l in sys.stdin:\n  d=json.loads(l); print(d['ts'][11:19], d['rule'])"`,
+  'd=$(ls -d ~/.claude/plugins/cache/*/nine-lives/*/ 2>/dev/null | tail -1); echo $d; grep -rn "config-edit" $d --include=*.js --include=*.md 2>/dev/null | grep -v test | head -8 | cut -c1-220',
+  `cd /srv/recon; gh issue create -R someone/nine-lives -t "config-edit asks too often" -b "Goal: ask only when the command can WRITE a real config target (nine-lives.json, settings*.json, hooks, plugin dirs); make it configurable ('config-edit': 'ask'|'warn'|'deny')." | tail -1`,
+  "cd /srv/recon; cat > tasks/job-x.md <<'EOF'\n# Job: narrow the config-edit ask\n\nGoal: ask only when a command can WRITE nine-lives.json, Claude settings*.json, hooks. Make it configurable (`\"config-edit\": \"ask\"|\"warn\"|\"deny\"`).\nEOF\necho \"- 12 Dec: after the fix remove the config-edit line from nine-lives.json.\" >> notes/handoff.md",
+  // plain reads and unrelated writes near config names
+  'cat ~/.claude/settings.json | head -5', 'echo x >> ~/.claude/projects/p/memory/m.md', 'ls ~/.claude/plugins > /tmp/list.txt',
+  'tail -3 ~/.claude/nine-lives.log | python3 -c "import json"', 'f=$(ls ~/.claude/plugins); grep -c x $f', 'gh issue comment 1 -R a/nine-lives -b "see nine-lives.json"',
+  "cat > /tmp/notes.md <<'EOF'\nset {\"rules\":{\"config-edit\":\"warn\"}} in ~/.claude/nine-lives.json\nEOF"];
+REPLAY_1212.forEach((cmd) => check(`config-edit #15 allows: ${cmd.slice(0, 70)}`, cc(cmd).d === 'allow', cc(cmd).reason.slice(0, 80)));
+// must ask: writes to settings, hooks and plugins, and the limits of the new heredoc, comment, $ and redirect handling
+const ASK_15 = [`cd /srv/recon/.claude && python3 -c "\nimport json;p='settings.local.json';s=json.load(open(p))\njson.dump(s,open(p,'w'),indent=2)"`,
+  'cp /tmp/x ~/.claude/settings.json', 'echo 1 >> .claude/settings.local.json', "sed -i 's/a/b/' ~/.claude/hooks/x.sh", 'mv ~/.claude/plugins/x /tmp/',
+  'tee ~/.claude/settings.json < /tmp/x', "cat > .claude/nine-lives.json <<'EOF'\n{}\nEOF", "cat <<'EOF' > .claude/settings.json\nx\nEOF",
+  'cat > /tmp/x <<EOF\n$(cp /tmp/y .claude/nine-lives.json)\nEOF', 'echo `x # `; echo 1 > .claude/settings.json', 'echo 1 # x\necho 2 > ~/.claude/settings.json',
+  'd=~/.claude; cp /tmp/x $d/settings.json', 'echo hi > $(echo ~/.claude/settings.json)', 'echo nine-lives | python3 -c "import json"',
+  'cd ~/.claude; echo 1 > settings.json', 'cd $D; echo 1 > settings.json; ls ~/.claude', 'echo x > cl-link/settings.json; ls .claude',
+  'rg --files $d ~/.claude/plugins', 'git diff $x ~/.claude/settings.json', 'GIT_PAGER=x; git log ~/.claude/settings.json',
+  'gh issue create -t x -b nine-lives.json --editor', 'gh issue create -t x -b nine-lives.json -e', 'echo hi >&~/.claude/settings.json',
+  'cp /tmp/x ~/.claude/nine-lives.log; mv ~/.claude/nine-lives.log ~/.claude/nine-lives.json'];
+ASK_15.forEach((cmd) => check(`config-edit #15 still asks: ${cmd.slice(0, 70)}`, cc(cmd).d === 'ask', cc(cmd).d));
+// the level: only the user file sets it (ask | warn | deny); project files and NINE_LIVES_OFF=all do not
+const lvl = (v, file) => { clear(); put(UCFG, { preset: 'relaxed', off: ['all'] }); if (file) put(file, { rules: { 'config-edit': v } }); return edit(CFG); };
+check('config-edit: user file "warn" turns the ask into a note', (() => { const r = lvl('warn', UCFG); return r.d === 'allow' && r.ctx.includes('[config-edit]'); })());
+check('config-edit: user file "deny" blocks', (() => { const r = lvl('deny', UCFG); return r.d === 'deny' && r.reason.includes('config-edit'); })());
+check('config-edit: "warn" also covers Bash', (() => { lvl('warn', UCFG); return cc('cp /tmp/x ~/.claude/settings.json').d === 'allow'; })());
+check('config-edit: a project file cannot change it', (() => { const r = lvl('warn', CFG); return r.d === 'ask' && /config-edit" is read only from ~\/\.claude\/nine-lives\.json/.test(r.reason); })());
+check('config-edit: a bad value warns and keeps ask', (() => { const r = lvl('off', UCFG); return r.d === 'ask' && /must be one of ask, warn, deny/.test(r.reason); })());
+check('config-edit: /nine-lives shows the level and why', (() => {
+  lvl('deny', UCFG);
+  const show = (...a) => cp.spawnSync('node', [GUARD, 'config', ...a], { cwd: R.feat, encoding: 'utf8', env: { ...env, NINE_LIVES_PRESET: '', CLAUDE_PROJECT_DIR: R.feat } }).stdout;
+  const o = show(); const w = show('why', 'config-edit'); return /config-edit: deny\s+\(from user/.test(o) && /active here: deny/.test(w); })());
+clear(); put(UCFG, { preset: 'relaxed', off: ['all'] });
 // known false positive, same as main: a repo path with "nine-lives" plus any "json" asks. Tracked in nine-lives#7.
 check('repo path + json still asks (nine-lives#7)', cc('git -C /x/nine-lives/repo add package.json README.md').d === 'ask');
 clear();
