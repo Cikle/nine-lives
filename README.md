@@ -192,7 +192,7 @@ A project file can loosen or tighten. It is checked into the repo, so everyone o
 
 ### Unattended runs
 
-In a run where nobody watches (a cron job, `claude -p`, a background agent), an `ask` waits for an answer that never comes or wastes a retry. In unattended mode every `ask` that is still left becomes a `deny`, and the reason starts with: "Unattended run: no one can approve this. Do the safe alternative or report it as blocked." `block` and `warn` do not change. The config-edit prompt becomes a deny too, so an unattended Claude can never loosen its own guard (unless your user file sets `config-edit` to `warn`).
+In a run where nobody watches (a cron job, `claude -p`, a background agent), an `ask` waits for an answer that never comes or wastes a retry. In unattended mode every `ask` that is still left becomes a `deny`, and the reason starts with: "Unattended run: no one can approve this. Do the safe alternative or report it as blocked." `block` and `warn` do not change. The config-edit prompt becomes a deny too, so an unattended Claude cannot loosen its own guard (unless your user file sets `config-edit` to `warn`). In dontAsk mode [Bypass mode](#bypass-mode-no-prompts) is applied first, so config-edit and the workflow rules only warn there; set `{"bypass":{"config-edit":"deny"}}` in your user file to keep those runs strict.
 
 - `"unattended": true` or `NINE_LIVES_UNATTENDED=1`: always on. `false` or `NINE_LIVES_UNATTENDED=0`: always off.
 - `"auto"` (default): on only when Claude Code runs with `--permission-mode dontAsk`. `claude -p` reports the same mode as an interactive session, so it cannot be told apart: set `NINE_LIVES_UNATTENDED=1` in the script that starts it.

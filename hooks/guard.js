@@ -1084,7 +1084,7 @@ function makeGuard(cwd) {
 const FILE_HINT = '.claude/nine-lives.json';
 const USER_HINT = '~/.claude/nine-lives.json';
 function offLine(h) { // the last line of every block/ask message: the exact config that turns the rule into a warning
-  if (h.id === 'config-edit') return CONFIG_EDIT_LINE;
+  if (h.id === 'config-edit') return h.noPrompt ? `To change this: {"bypass":{"config-edit":"warn"}} in ${USER_HINT} only warns in bypass mode.` : CONFIG_EDIT_LINE;
   const floor = FLOOR.has(h.id);
   const sec = ['secret-read', 'env-dump', 'secret-scan'].includes(h.id);
   const parts = [];

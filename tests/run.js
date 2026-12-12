@@ -826,7 +826,7 @@ check('bypass override: warn rule -> deny', (() => { const r = pmr('bypassPermis
 check('bypass override: deny rule -> warn', got(pmr('bypassPermissions', 'kubectl delete pod x'), 'infra-delete') === 'warn');
 check('bypass override: "ask" keeps the prompt in bypassPermissions', pmr('bypassPermissions', 'gh pr merge 12 --merge').d === 'ask');
 check('bypass override: "ask" in dontAsk + unattended auto is denied', pmr('dontAsk', 'gh pr merge 12 --merge', { NINE_LIVES_UNATTENDED: '' }).d === 'deny');
-check('bypass override: config-edit deny', run('edit', { permission_mode: 'bypassPermissions', tool_name: 'Edit', tool_input: { file_path: CFG } }, R.feat, { NINE_LIVES_PRESET: '' }).d === 'deny');
+check('bypass override: config-edit deny names the bypass switch', (() => { const r = run('edit', { permission_mode: 'bypassPermissions', tool_name: 'Edit', tool_input: { file_path: CFG } }, R.feat, { NINE_LIVES_PRESET: '' }); return r.d === 'deny' && lastLine(r).includes('{"bypass":{"config-edit":"warn"}}'); })());
 check('bypass override: no effect outside bypass', pmr('default', 'git add -A').d === 'ask' && pmr('default', 'kubectl delete pod x').d === 'ask');
 check('bypass: /nine-lives shows the bypass column and why', (() => {
   const o = cfgOut(); const w = cfgOut('why', 'infra-delete');
