@@ -690,7 +690,11 @@ const ASK_15 = [`cd /srv/recon/.claude && python3 -c "\nimport json;p='settings.
   "echo a | sed '/a/e echo x > nine-lives.j*'", "echo a | sed -n '\\,a,e echo x > nine-lives.j*'", "echo a | sed '1!e echo x > nine-lives.j*'",
   "echo a | sed --expression='/a/e echo x > nine-lives.j*'", "echo a | sed -e '/a/ e echo x > nine-lives.j*'",
   "echo '* * * * * echo x > nine-lives.j*' | crontab", `seq 1 9 | sort -S 1 --compress-program 'sh -c "echo x > nine-lives.j*"'`,
-  "echo 'echo x > nine-lives.jx' | tr x '*' | sh"];
+  "echo 'echo x > nine-lives.jx' | tr x '*' | sh",
+  // fourth review of #15: more spellings of the sed e command
+  "echo a | sed '1e echo x > nine-lives.j*'", "echo a | sed '2,3e echo x > nine-lives.j*'", "echo a | sed '/a/eecho x > nine-lives.j*'",
+  "echo a | sed '1eecho x > nine-lives.j*'", "echo a | sed 'eecho x > nine-lives.j*'", "echo a | sed -n '/a/Ie echo x > nine-lives.j*'",
+  "echo a | sed 's/a/b/;1ecmd nine-live?.json'"];
 ASK_15.forEach((cmd) => check(`config-edit #15 still asks: ${cmd.slice(0, 70)}`, cc(cmd).d === 'ask', cc(cmd).d));
 // the level: only the user file sets it (ask | warn | deny); project files and NINE_LIVES_OFF=all do not
 const lvl = (v, file) => { clear(); put(UCFG, { preset: 'relaxed', off: ['all'] }); if (file) put(file, { rules: { 'config-edit': v } }); return edit(CFG); };

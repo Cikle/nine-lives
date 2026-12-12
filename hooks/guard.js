@@ -952,7 +952,8 @@ function makeGuard(cwd) {
     const KEYWORDS = /^(!|\{|\}|if|then|else|elif|fi|do|done|while|until|time)$/;
     const cmd0 = (s) => s.find((x) => !KEYWORDS.test(x)) || ''; // "do printf x" -> printf
     // sed runs a shell with the e command or the e flag of s///; gh alias/extension run programs; crontab installs a schedule
-    const sedExec = (s) => s.some((a) => /(^|[^\w\\])e(\s|;|$)/.test(a) || /(^|[;\n{])[^;\n{]*?s([^\w\s\\])(?:\\.|(?!\2)[^\\])*\2(?:\\.|(?!\2)[^\\])*\2[a-zA-Z\d]*e/.test(a));
+    // an e after an address character (1e, /a/e, /a/Ie, $e, !e, ;e, {e) or at the start of a script: may be the e command
+    const sedExec = (s) => s.some((a) => /(^|[\d$/!}IM;{\s,])e/.test(a) || /(^|[;\n{])[^;\n{]*?s([^\w\s\\])(?:\\.|(?!\2)[^\\])*\2(?:\\.|(?!\2)[^\\])*\2[a-zA-Z\d]*e/.test(a));
     const noCode = (s) => {
       const c = cmd0(s);
       if (!c || s.every((x) => KEYWORDS.test(x) || /^[A-Za-z_]\w*=/.test(x))) return true;
