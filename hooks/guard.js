@@ -52,7 +52,13 @@ const MODES = ['off', 'warn', 'ask', 'block'];
 // A project file may lower these only as far as "ask"; user file and env may switch them off.
 const CONFIG_EDIT_MODES = ['ask', 'warn', 'deny']; // the config-edit check: set only in ~/.claude/nine-lives.json
 const FLOOR = new Set(['secret-read', 'env-dump', 'secret-scan', 'rm-rf', 'repo-delete', 'merge-admin', 'disk-wipe']);
-const KEYS = ['preset', 'rules', 'protectedBranches', 'allowCommands', 'secretFiles', 'ignorePaths', 'outboundHosts', 'off', 'warnOnce', 'unattended', 'log'];
+const KEYS = ['preset', 'rules', 'bypass', 'protectedBranches', 'allowCommands', 'secretFiles', 'ignorePaths', 'outboundHosts', 'off', 'warnOnce', 'unattended', 'log'];
+// bypassPermissions / dontAsk: nobody expects a prompt, so an "ask" becomes one of these (strict preset: all deny).
+// The rest of the ask rules become deny: they lose data, publish code or hide a command.
+const NO_PROMPT_MODES = ['bypassPermissions', 'dontAsk'];
+const NO_PROMPT_WARN = new Set(['force-lease', 'push-main', 'commit-main', 'no-verify', 'add-all', 'config-alias', 'merge-gate', 'pkill-pattern', 'delete-outside', 'outbound']);
+const BYPASS_LEVELS = ['warn', 'deny', 'ask'];
+const ruleNames = () => Object.keys(RULES).concat('config-edit').join(', ');
 const DEFAULT_HOSTS = ['github.com', 'api.github.com', '*.anthropic.com', 'localhost'];
 const list = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
 
@@ -103,9 +109,21 @@ function cleanLayer(data, label, warn) { // keeps the valid keys, warns about th
       Object.entries(data.rules).forEach(([id, m]) => {
         if (id === 'config-edit') {
           if (CONFIG_EDIT_MODES.includes(m)) out.configEdit = m; else bad(`rule "config-edit" is ${JSON.stringify(m)}, must be one of ${CONFIG_EDIT_MODES.join(', ')}; ignored`);
-        } else if (!RULES[id]) bad(`unknown rule "${id}" ignored (see /nine-lives)`);
+        } else if (!RULES[id]) bad(`unknown rule "${id}" ignored. Valid rules: ${ruleNames()}`);
         else if (!MODES.includes(m)) bad(`rule "${id}" is ${JSON.stringify(m)}, must be one of ${MODES.join(', ')}; ignored`);
         else out.rules[id] = m;
+      });
+    }
+  }
+  if (data.bypass !== undefined) {
+    if (!data.bypass || typeof data.bypass !== 'object' || Array.isArray(data.bypass)) bad('"bypass" must be an object like {"merge-gate":"deny"}; ignored');
+    else {
+      out.bypass = {};
+      Object.entries(data.bypass).forEach(([id, m]) => {
+        if (!RULES[id] && id !== 'config-edit') bad(`"bypass": unknown rule "${id}" ignored. Valid rules: ${ruleNames()}`);
+        else if (FLOOR.has(id)) bad(`"bypass": ${id} is always denied when no one is asked; ignored`);
+        else if (!BYPASS_LEVELS.includes(m)) bad(`"bypass": rule "${id}" is ${JSON.stringify(m)}, must be one of ${BYPASS_LEVELS.join(', ')}; ignored`);
+        else out.bypass[id] = m;
       });
     }
   }
@@ -159,7 +177,7 @@ function loadConfig(root) {
 
   const cfg = { preset: { v: 'balanced', src: 'default' }, protectedBranches: { v: ['main', 'master'], src: 'default' },
     warnOnce: { v: true, src: 'default' }, unattended: { v: 'auto', src: 'default' }, log: { v: true, src: 'default' }, configEdit: { v: 'ask', src: 'default' },
-    rules: {}, allowCommands: [], secretFiles: [], ignorePaths: [], warnings,
+    rules: {}, bypass: {}, allowCommands: [], secretFiles: [], ignorePaths: [], warnings,
     outboundHosts: DEFAULT_HOSTS.map((h) => ({ pat: h, src: 'default' })) };
   layers.forEach((l) => { if (l.data.preset) cfg.preset = { v: l.data.preset, src: l.src }; });
   const pi = 1 + PRESETS.indexOf(cfg.preset.v);
@@ -174,7 +192,12 @@ function loadConfig(root) {
     (l.data.off || []).forEach((id) => {
       if (id === 'all') Object.keys(RULES).forEach((r) => setRule(l, r, 'off'));
       else if (RULES[id]) setRule(l, id, 'off');
+      else if (id === 'config-edit') warn(`nine-lives: ${l.name}: "off" cannot switch off config-edit; use {"rules":{"config-edit":"warn"}} in ~/.claude/nine-lives.json`);
+      else warn(`nine-lives: ${l.name}: "off": unknown rule "${id}" ignored. Valid: all, ${Object.keys(RULES).join(', ')}`);
     });
+    // like config-edit: a cloned repo must not be able to turn its own asks into warnings in bypass mode
+    if (l.data.bypass && l.src === 'user') Object.entries(l.data.bypass).forEach(([id, m]) => { cfg.bypass[id] = { v: m, src: l.src }; });
+    else if (l.data.bypass) warn(`nine-lives: ${l.name}: "bypass" is read only from ~/.claude/nine-lives.json; ignored`);
     if (l.data.protectedBranches) cfg.protectedBranches = { v: l.data.protectedBranches, src: l.src };
     if (l.data.warnOnce !== undefined) cfg.warnOnce = { v: l.data.warnOnce, src: l.src };
     if (l.data.unattended !== undefined) cfg.unattended = { v: l.data.unattended, src: l.src };
@@ -1060,13 +1083,17 @@ function makeGuard(cwd) {
 // ---------- output ----------
 const FILE_HINT = '.claude/nine-lives.json';
 const USER_HINT = '~/.claude/nine-lives.json';
-function offLine(h) { // the last line of every block/ask message: how to switch it off or allow it
+function offLine(h) { // the last line of every block/ask message: the exact config that turns the rule into a warning
+  if (h.id === 'config-edit') return CONFIG_EDIT_LINE;
   const floor = FLOOR.has(h.id);
   const sec = ['secret-read', 'env-dump', 'secret-scan'].includes(h.id);
-  const parts = [`{"rules":{"${h.id}":"off"}} in ${floor ? USER_HINT : FILE_HINT}`];
-  if (h.id === 'secret-scan') parts.push('or {"ignorePaths":["tests/fixtures/**"]} for test files');
-  else if (!sec && h.seg) parts.push(`or {"allowCommands":[${JSON.stringify(h.seg)}]} to allow just this command`);
-  return `To change this: ${parts.join(', ')}.`;
+  const parts = [];
+  if (h.id === 'secret-scan') parts.push('{"ignorePaths":["tests/fixtures/**"]} skips test files');
+  else if (!sec && h.seg) parts.push(`{"allowCommands":[${JSON.stringify(h.seg)}]} allows just this command`);
+  // denied only because no one is asked in bypass mode: the bypass switch is the one that matters
+  if (h.noPrompt && !floor) parts.push(`{"bypass":{"${h.id}":"warn"}} in ${USER_HINT} only warns in bypass mode`);
+  else parts.push(`{"rules":{"${h.id}":"warn"}} in ${floor ? USER_HINT : FILE_HINT} only warns ("off" stops it)`);
+  return `To change this: ${parts.join('; ')}.`;
 }
 
 // warnOnce: drop warn rules already shown in this session. Any state-file error -> warn as before.
@@ -1097,14 +1124,15 @@ function emit(hits, warnings, sessionId, unattended) {
   const next = (h) => (h.level === 'block'
     ? 'Next: tell the user why in one sentence and ask: "Allow this once, always for this project, or keep blocking?" No config change without their yes.'
     : 'Approve to allow once; say "always allow this for this project" to remember it.');
-  // unattended: nobody can approve or change the config, so only the reason and the safe alternative are useful
-  const msg = (h) => (h.id === 'config-edit' ? `nine-lives [config-edit]: ${h.why}\n${h.fix}\n${CONFIG_EDIT_LINE}`
-    : `nine-lives [${h.id}]: ${h.why}\nInstead: ${h.fix}${unattended ? '' : `\n${next(h)}\n${offLine(h)}`}`);
-  if (blocks.length) return out({ permissionDecision: 'deny', permissionDecisionReason: pre + blocks.map(msg).join('\n\n') + (unattended ? '\n\n' + UNATTENDED_LINE : '') });
-  if (asks.length && unattended) return out({ permissionDecision: 'deny', permissionDecisionReason: pre + asks.map(msg).join('\n\n') + '\n\n' + UNATTENDED_LINE });
+  // every message ends with the config line that turns the rule into a warning; unattended: no "Next" (nobody answers)
+  const nb = (h) => (h.noPrompt ? 'Bypass mode: this rule would ask, but no prompt is expected here, so it is denied.' : unattended || h.id === 'config-edit' ? '' : next(h));
+  const msg = (h) => [`nine-lives [${h.id}]: ${h.why}`, h.id === 'config-edit' ? h.fix : `Instead: ${h.fix}`, nb(h), offLine(h)].filter(Boolean).join('\n');
+  const ua = unattended ? UNATTENDED_LINE + '\n\n' : '';
+  if (blocks.length) return out({ permissionDecision: 'deny', permissionDecisionReason: pre + ua + blocks.map(msg).join('\n\n') });
+  if (asks.length && unattended) return out({ permissionDecision: 'deny', permissionDecisionReason: pre + ua + asks.map(msg).join('\n\n') });
   if (asks.length) return out({ permissionDecision: 'ask', permissionDecisionReason: pre + asks.map(msg).join('\n\n') });
   // warn: no permissionDecision, so the normal permission flow is untouched; Claude gets the note as context
-  const ctx = pre + warns.map((h) => `nine-lives [${h.id}] (warning only): ${h.why} Safer: ${h.fix}`).join('\n');
+  const ctx = pre + warns.map((h) => `nine-lives [${h.id}] (warning only${h.noPrompt ? ', bypass mode' : ''}): ${h.why} Safer: ${h.fix}`).join('\n');
   if (ctx.trim()) return out({ additionalContext: ctx.trim() });
 }
 
@@ -1119,6 +1147,7 @@ function freshWarnings(ws, root) {
 
 // ---------- block log + stats ----------
 const LOG_MAX = 1024 * 1024;
+const NOISY = 5; // asks per rule per day before /nine-lives stats suggests the switch
 const logFile = () => path.join(os.homedir(), '.claude', 'nine-lives.log');
 function redact(s) { // key formats -> [redacted], secret-type paths -> [secret-path]; then the first 80 characters
   let x = String(s);
@@ -1146,6 +1175,7 @@ function showStats(daysArg) {
   const days = Number(daysArg) > 0 ? Number(daysArg) : 7;
   const since = Date.now() - days * 86400000;
   const counts = {}; let n = 0;
+  const perDay = {}; // "rule day" -> asks
   [logFile() + '.1', logFile()].forEach((f) => {
     let txt = '';
     try { txt = fs.readFileSync(f, 'utf8'); } catch (e) { return; }
@@ -1155,6 +1185,7 @@ function showStats(daysArg) {
       if (!d || typeof d.rule !== 'string' || !(Date.parse(d.ts) >= since)) return;
       const c = counts[d.rule] || (counts[d.rule] = { deny: 0, ask: 0, warn: 0 });
       if (d.decision in c) { c[d.decision]++; n++; }
+      if (d.decision === 'ask') { const k = d.rule + ' ' + String(d.ts).slice(0, 10); perDay[k] = (perDay[k] || 0) + 1; }
     });
   });
   const L = [`nine-lives stats: last ${days} day${days === 1 ? '' : 's'}, ${n} event${n === 1 ? '' : 's'} (~/.claude/nine-lives.log)`];
@@ -1162,6 +1193,17 @@ function showStats(daysArg) {
   L.push('', 'rule              deny   ask  warn');
   Object.entries(counts).sort((a, b) => (b[1].deny + b[1].ask + b[1].warn) - (a[1].deny + a[1].ask + a[1].warn))
     .forEach(([id, c]) => L.push(`${id.padEnd(17)} ${String(c.deny).padStart(4)} ${String(c.ask).padStart(5)} ${String(c.warn).padStart(5)}`));
+  // noisy: more than NOISY asks on one day -> name the busiest day and the switch that turns it into a warning
+  const worst = {};
+  Object.entries(perDay).forEach(([k, v]) => { const [id, day] = k.split(' '); if (v > NOISY && (!worst[id] || v > worst[id].v)) worst[id] = { day, v }; });
+  const ids = Object.keys(worst);
+  if (ids.length) {
+    L.push('', `Noisy rules (more than ${NOISY} asks on one day):`);
+    ids.forEach((id) => {
+      const file = id === 'config-edit' || FLOOR.has(id) ? USER_HINT : `${FILE_HINT} (or ${USER_HINT} for all projects)`;
+      L.push(`  ${id}: ${worst[id].v} asks on ${worst[id].day}. To only warn: {"rules":{"${id}":"warn"}} in ${file}`);
+    });
+  }
   return L.join('\n');
 }
 
@@ -1322,8 +1364,16 @@ function showConfig(cfg, root) {
   const changed = Object.keys(RULES).filter((id) => !cfg.rules[id].src.startsWith('preset'));
   if (changed.length) L.push('Rules changed from the preset: ' + changed.map((id) => `${id}=${cfg.rules[id].level} [${cfg.rules[id].src}]`).join(', '));
   L.push('Forget one: /nine-lives forget <rule or exact pattern>  (add --user for the user file).');
-  L.push('', 'rule              mode    source');
-  Object.keys(RULES).forEach((id) => L.push(`${id.padEnd(17)} ${cfg.rules[id].level.padEnd(7)} ${cfg.rules[id].src}`));
+  // "bypass" = the mode in bypassPermissions / dontAsk, where no one expects a prompt; every ask shows its switch
+  const bp = (id, lvl) => (lvl === 'ask' ? noPromptLevel(cfg, id).replace('block', 'deny') : '-');
+  L.push('', 'rule              mode    bypass  source');
+  Object.keys(RULES).forEach((id) => {
+    const lv = cfg.rules[id].level;
+    L.push(`${id.padEnd(17)} ${lv.padEnd(7)} ${bp(id, lv).padEnd(7)} ${cfg.rules[id].src}${lv === 'ask' ? `   to only warn: {"rules":{"${id}":"warn"}}` : ''}`);
+  });
+  const ce = cfg.configEdit.v;
+  L.push(`${'config-edit'.padEnd(17)} ${ce.padEnd(7)} ${bp('config-edit', ce).padEnd(7)} ${cfg.configEdit.src}${ce === 'ask' ? `   to only warn: {"rules":{"config-edit":"warn"}} in ${USER_HINT}` : ''}`);
+  L.push('Bypass column: what an ask becomes in bypassPermissions / dontAsk mode. Change it in the user file: {"bypass":{"merge-gate":"deny"}} (warn | deny | ask).');
   L.push('', 'Files, low to high priority: ~/.claude/nine-lives.json, .nine-lives.json (old), .claude/nine-lives.json, environment (NINE_LIVES_PRESET, NINE_LIVES_OFF, NINE_LIVES_PROTECTED, NINE_LIVES_WARN_ONCE, NINE_LIVES_UNATTENDED).',
     'Modes: off | warn | ask | block. Example: {"rules":{"force-push":"off"}}. Why a rule exists: /nine-lives why <rule>. Counts per rule: /nine-lives stats [days].');
   cfg.warnings.forEach((w) => L.push('', w));
@@ -1343,6 +1393,7 @@ function forget(root, what, user) {
     const d = r.data; let hit = false;
     if (RULES[what] || what === 'config-edit') {
       if (d.rules && what in d.rules) { delete d.rules[what]; hit = true; }
+      if (d.bypass && typeof d.bypass === 'object' && what in d.bypass) { delete d.bypass[what]; hit = true; }
       if (Array.isArray(d.off) && d.off.includes(what)) { d.off = d.off.filter((x) => x !== what); hit = true; }
     } else if (Array.isArray(d.allowCommands)) {
       const keep = d.allowCommands.filter((e) => (typeof e === 'string' ? e : e && e.pattern) !== what);
@@ -1355,16 +1406,31 @@ function forget(root, what, user) {
   return `nine-lives: forgot ${JSON.stringify(what)} in ${done.join(', ')}.${def} To undo: add it again.`;
 }
 
+function bypassWhy(cfg, id) {
+  const o = cfg.bypass[id];
+  const lv = noPromptLevel(cfg, id).replace('block', 'deny');
+  if (FLOOR.has(id)) return `in bypassPermissions / dontAsk an ask becomes: ${lv} (fixed)`;
+  return `in bypassPermissions / dontAsk an ask becomes: ${lv} (from ${o ? o.src : 'default'}; {"bypass":{"${id}":"warn"}} in ${USER_HINT} changes it)`;
+}
 function showWhy(cfg, id) {
   if (id === 'config-edit') {
     return ['config-edit: a command or edit that can write nine-lives.json, Claude settings*.json, hooks or plugins could switch the guard off.',
-      `active here: ${cfg.configEdit.v} (from ${cfg.configEdit.src})`, CONFIG_EDIT_LINE].join('\n');
+      `active here: ${cfg.configEdit.v} (from ${cfg.configEdit.src})`, bypassWhy(cfg, 'config-edit'), CONFIG_EDIT_LINE].join('\n');
   }
-  if (!RULES[id]) return `nine-lives: no rule called "${id}". Rules: ${Object.keys(RULES).join(', ')}`;
+  if (!RULES[id]) return `nine-lives: no rule called "${id}". Rules: ${ruleNames()}`;
   const r = RULES[id];
   return [`${id}: ${r[0]}`, `strict: ${r[1]}   balanced: ${r[2]}   relaxed: ${r[3]}`,
-    `active here: ${cfg.rules[id].level} (from ${cfg.rules[id].src})`,
+    `active here: ${cfg.rules[id].level} (from ${cfg.rules[id].src})`, bypassWhy(cfg, id),
     `Change it: {"rules":{"${id}":"warn"}} in ${FILE_HINT}${FLOOR.has(id) ? ` (a project file can lower this rule only to "ask"; "off" goes in ${USER_HINT})` : ''}`].join('\n');
+}
+
+// what an "ask" becomes in bypassPermissions / dontAsk: block | warn | ask (ask only if the user file says so)
+function noPromptLevel(cfg, id) {
+  if (FLOOR.has(id)) return 'block';
+  const o = cfg.bypass[id];
+  if (o) return o.v === 'deny' ? 'block' : o.v;
+  if (id === 'config-edit') return 'warn';
+  return cfg.preset.v !== 'strict' && NO_PROMPT_WARN.has(id) ? 'warn' : 'block';
 }
 
 function main() {
@@ -1411,6 +1477,9 @@ function main() {
   // "auto": Claude Code's dontAsk mode is the one reliable sign that no one answers prompts (claude -p reports "default")
   const ua = g.cfg.unattended.v;
   const unattended = ua === true || (ua === 'auto' && input.permission_mode === 'dontAsk');
+  if (NO_PROMPT_MODES.includes(input.permission_mode)) {
+    g.hits.forEach((h) => { if (h.level === 'ask') { h.level = noPromptLevel(g.cfg, h.id); h.noPrompt = h.level !== 'ask'; } });
+  }
   if (g.cfg.log.v) {
     const p = [ti.file_path, ti.notebook_path, ti.path, ti.glob].find((x) => typeof x === 'string');
     logHits(g.hits, input.tool_name, cwd, typeof ti.command === 'string' ? ti.command : p && path.basename(p), unattended);

@@ -454,7 +454,7 @@ check('warnOnce: no session id -> shown every time', ['a', 'b'].every(() => ws('
     if (mode === 'off') check(`off for ${id}: silent`, r.pd === undefined && r.ctx === '');
     if (mode === 'ask' || mode === 'block') {
       const last = r.reason.trim().split('\n').pop();
-      check(`${mode} message for ${id} ends with the config line`, last.startsWith('To change this:') && last.includes(`{"rules":{"${id}":"off"}}`), last);
+      check(`${mode} message for ${id} ends with the config line`, last.startsWith('To change this:') && last.includes(`{"rules":{"${id}":"warn"}}`), last);
     }
   });
 });
@@ -473,7 +473,7 @@ put(UCFG, { preset: 'strict', rules: { 'add-all': 'off' } }); put(CFG, { preset:
 check('explicit rule in user file survives a later preset', c('git add -A').d === 'allow');
 check('config shows the source of each value', (() => {
   const o = cp.spawnSync('node', [GUARD, 'config'], { cwd: R.feat, encoding: 'utf8', env: { ...env, NINE_LIVES_PRESET: '', CLAUDE_PROJECT_DIR: R.feat } }).stdout;
-  return /preset: relaxed\s+\(from project\)/.test(o) && /add-all\s+off\s+user/.test(o) && /reset-hard\s+ask\s+preset relaxed/.test(o);
+  return /preset: relaxed\s+\(from project\)/.test(o) && /add-all\s+off\s+-\s+user/.test(o) && /reset-hard\s+ask\s+deny\s+preset relaxed\s+to only warn: \{"rules":\{"reset-hard":"warn"\}\}/.test(o);
 })());
 clear();
 
@@ -744,9 +744,10 @@ clear();
 const bm = c('git reset --hard');
 check('block message asks the user once / project / keep blocking', bm.reason.includes('Allow this once, always for this project, or keep blocking?') && bm.reason.trim().split('\n').pop().startsWith('To change this:'));
 check('ask message says approve the prompt for once', c('git add -A').reason.includes('Approve to allow once'));
-// unattended: no Next / To change this lines (nobody can answer or edit the config), one unattended line at the end
+// unattended: no Next line (nobody can answer), the unattended line first, the config line still last
+const UA_LINE = 'Unattended run: no one can approve this. Do the safe alternative or report it as blocked.';
 const ub = c('git reset --hard', 'feat', { NINE_LIVES_UNATTENDED: '1' });
-check('unattended block message is short', ub.d === 'deny' && !ub.reason.includes('Next:') && !ub.reason.includes('To change this') && ub.reason.trim().endsWith('report it as blocked.'), ub.reason);
+check('unattended block message is short', ub.d === 'deny' && !ub.reason.includes('Next:') && ub.reason.startsWith(UA_LINE) && ub.reason.trim().split('\n').pop().includes('{"rules":{"reset-hard":"warn"}}'), ub.reason);
 check('block message stays under 600 characters', bm.reason.length < 600, String(bm.reason.length));
 
 // /nine-lives why
@@ -763,27 +764,112 @@ check('pkill-pattern: strict asks', c('pkill node', 'feat', PRE('strict')).d ===
 check('pkill-pattern: option values are not patterns', ['pkill -u bob', 'pkill -9 -u bob', 'pkill --signal TERM -P 123'].every((x) => c(x, 'feat', PRE('strict')).d === 'allow'));
 check('pkill-pattern: pattern after an option value still fires', ['pkill -u bob x', 'pkill -f x'].every((x) => c(x, 'feat', PRE('strict')).d === 'ask'));
 
-// unattended: every ask becomes deny, with the unattended line last
+// unattended: every ask becomes deny, with the unattended line first
 const UA = { NINE_LIVES_UNATTENDED: '1' };
 const ua = c('git add -A', 'feat', UA);
-check('unattended: ask becomes deny', ua.d === 'deny' && ua.reason.trim().endsWith('Unattended run: no one can approve this. Do the safe alternative or report it as blocked.'), ua.reason);
+check('unattended: ask becomes deny', ua.d === 'deny' && ua.reason.startsWith(UA_LINE) && ua.reason.trim().split('\n').pop().includes('{"rules":{"add-all":"warn"}}'), ua.reason);
 check('unattended: no "approve this prompt" line', !ua.reason.includes('Approve this prompt'));
 check('unattended: deny stays deny', c('git reset --hard', 'feat', UA).d === 'deny');
 check('unattended: warn stays a warning', (() => { const r = c('git commit -m x', 'main', UA); return r.pd === undefined && r.ctx.includes('[commit-main]'); })());
 check('not unattended: ask unchanged', c('git add -A').d === 'ask' && c('git add -A', 'feat', { NINE_LIVES_UNATTENDED: '0' }).d === 'ask');
-const pm = (mode, x) => run('bash', { permission_mode: mode, tool_name: 'Bash', tool_input: { command: 'git add -A' } }, R.feat, { NINE_LIVES_PRESET: '', ...(x || {}) });
-check('unattended auto: dontAsk mode denies', pm('dontAsk').d === 'deny');
+// dontAsk: the bypass mapping decides (infra-delete -> deny), unattended auto adds its line
+const pm = (mode, x, cmd) => run('bash', { permission_mode: mode, tool_name: 'Bash', tool_input: { command: cmd || 'kubectl delete pod x' } }, R.feat, { NINE_LIVES_PRESET: '', ...(x || {}) });
+check('unattended auto: dontAsk mode denies', (() => { const r = pm('dontAsk'); return r.d === 'deny' && r.reason.startsWith(UA_LINE); })());
 check('unattended auto: default mode still asks', pm('default').d === 'ask' && pm(undefined).d === 'ask');
-check('unattended env 0 beats dontAsk', pm('dontAsk', { NINE_LIVES_UNATTENDED: '0' }).d === 'ask');
+check('unattended env 0 + dontAsk: no unattended line, still no prompt', (() => { const r = pm('dontAsk', { NINE_LIVES_UNATTENDED: '0' }); return r.d === 'deny' && !r.reason.includes(UA_LINE); })());
 put(UCFG, { unattended: false });
-check('unattended false in config beats dontAsk', pm('dontAsk').d === 'ask');
+check('unattended false in config + dontAsk: no prompt', pm('dontAsk').d === 'deny' && pm('default').d === 'ask');
 put(UCFG, { unattended: true });
 check('unattended true in config denies', c('git add -A').d === 'deny');
-check('unattended: config edit becomes deny', (() => { const r = run('edit', { tool_name: 'Edit', tool_input: { file_path: CFG } }, R.feat, { NINE_LIVES_PRESET: '' }); return r.d === 'deny' && r.reason.includes('config-edit') && r.reason.trim().endsWith('report it as blocked.'); })());
+check('unattended: config edit becomes deny', (() => { const r = run('edit', { tool_name: 'Edit', tool_input: { file_path: CFG } }, R.feat, { NINE_LIVES_PRESET: '' }); return r.d === 'deny' && r.reason.includes('config-edit') && r.reason.startsWith(UA_LINE) && r.reason.trim().endsWith('A project file cannot.'); })());
 put(UCFG, { unattended: 'sometimes' });
 check('unattended: bad value ignored with a warning', (() => { const r = c('git add -A'); return r.d === 'ask' && /"unattended" must be/.test(r.reason); })());
 clear();
 check('config edit still asks when not unattended', run('edit', { tool_name: 'Edit', tool_input: { file_path: CFG } }, R.feat, { NINE_LIVES_PRESET: '' }).d === 'ask');
+
+// nine-lives#15 part 2: permission mode x rule level. bypassPermissions / dontAsk never prompt.
+const MODES_ALL = [undefined, 'default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk'];
+const NOPROMPT = ['bypassPermissions', 'dontAsk'];
+const pmr = (mode, cmd, x) => run('bash', { permission_mode: mode, tool_name: 'Bash', tool_input: { command: cmd } }, R.feat, { NINE_LIVES_PRESET: '', NINE_LIVES_UNATTENDED: '0', ...(x || {}) });
+const got = (r, id) => (r.d === 'allow' && r.ctx.includes(`[${id}]`) ? 'warn' : r.d);
+const lastLine = (r) => r.reason.trim().split('\n').pop();
+// [rule, command, what an ask becomes with no prompt, the switch named on the last line of that deny]
+[['add-all', 'git add -A', 'warn'], ['merge-gate', 'gh pr merge 12 --merge', 'warn'], ['infra-delete', 'kubectl delete pod x', 'deny', '{"bypass":{"infra-delete":"warn"}}'],
+  ['data-delete', 'psql -c "DROP TABLE users"', 'deny', '{"bypass":{"data-delete":"warn"}}'], ['rm-rf', 'rm -rf /etc/x', 'deny', '{"rules":{"rm-rf":"warn"}}']].forEach(([id, cmd, np, sw]) => {
+  ['off', 'warn', 'ask', 'block'].forEach((lv) => {
+    clear(); put(UCFG, { rules: { [id]: lv } });
+    MODES_ALL.forEach((m) => {
+      const no = NOPROMPT.includes(m);
+      const want = { off: 'allow', warn: 'warn', block: 'deny' }[lv] || (no ? np : 'ask');
+      const r = pmr(m, cmd);
+      check(`mode ${m} x ${id}=${lv} -> ${want}`, got(r, id) === want, `${got(r, id)} ${r.reason.slice(0, 150)}`);
+      if (want === 'ask' || want === 'deny') check(`mode ${m} x ${id}=${lv}: message ends with the switch`, lastLine(r).includes(no && lv === 'ask' ? sw : `{"rules":{"${id}":"warn"}}`), lastLine(r));
+      if (no && lv === 'ask' && np === 'deny') check(`mode ${m} x ${id}: says why there was no prompt`, r.reason.includes('Bypass mode: this rule would ask'));
+      if (no && lv === 'ask' && np === 'warn') check(`mode ${m} x ${id}: the warning says bypass mode`, r.ctx.includes(`[${id}] (warning only, bypass mode)`), r.ctx);
+    });
+  });
+});
+// config-edit: ask (default) -> warn with no prompt; warn stays warn; deny stays deny
+[undefined, 'ask', 'warn', 'deny'].forEach((v) => MODES_ALL.forEach((m) => {
+  clear(); put(UCFG, { off: ['all'], ...(v ? { rules: { 'config-edit': v } } : {}) });
+  const r = run('edit', { permission_mode: m, tool_name: 'Edit', tool_input: { file_path: CFG } }, R.feat, { NINE_LIVES_PRESET: '', NINE_LIVES_UNATTENDED: '0' });
+  const lv = v || 'ask';
+  const want = lv === 'ask' ? (NOPROMPT.includes(m) ? 'warn' : 'ask') : lv;
+  check(`mode ${m} x config-edit=${v} -> ${want}`, got(r, 'config-edit') === want, `${got(r, 'config-edit')} ${r.reason.slice(0, 100)}`);
+  if (want !== 'warn') check(`mode ${m} x config-edit=${v}: ends with the config-edit switch`, lastLine(r).includes('{"rules":{"config-edit":"warn"}}'), lastLine(r));
+}));
+clear();
+check('bypass: strict preset denies every ask', pmr('bypassPermissions', 'pkill node', PRE('strict')).d === 'deny' && pmr('default', 'pkill node', PRE('strict')).d === 'ask');
+check('dontAsk + unattended auto: deny starts with the unattended line', (() => { const r = pmr('dontAsk', 'kubectl delete pod x', { NINE_LIVES_UNATTENDED: '' }); return r.d === 'deny' && r.reason.startsWith(UA_LINE) && lastLine(r).includes('{"bypass":{"infra-delete":"warn"}}'); })());
+put(UCFG, { bypass: { 'add-all': 'deny', 'infra-delete': 'warn', 'merge-gate': 'ask', 'config-edit': 'deny' } });
+check('bypass override: warn rule -> deny', (() => { const r = pmr('bypassPermissions', 'git add -A'); return r.d === 'deny' && lastLine(r).includes('{"bypass":{"add-all":"warn"}}'); })());
+check('bypass override: deny rule -> warn', got(pmr('bypassPermissions', 'kubectl delete pod x'), 'infra-delete') === 'warn');
+check('bypass override: "ask" keeps the prompt in bypassPermissions', pmr('bypassPermissions', 'gh pr merge 12 --merge').d === 'ask');
+check('bypass override: "ask" in dontAsk + unattended auto is denied', pmr('dontAsk', 'gh pr merge 12 --merge', { NINE_LIVES_UNATTENDED: '' }).d === 'deny');
+check('bypass override: config-edit deny', run('edit', { permission_mode: 'bypassPermissions', tool_name: 'Edit', tool_input: { file_path: CFG } }, R.feat, { NINE_LIVES_PRESET: '' }).d === 'deny');
+check('bypass override: no effect outside bypass', pmr('default', 'git add -A').d === 'ask' && pmr('default', 'kubectl delete pod x').d === 'ask');
+check('bypass: /nine-lives shows the bypass column and why', (() => {
+  const o = cfgOut(); const w = cfgOut('why', 'infra-delete');
+  return /infra-delete\s+ask\s+warn\s+preset balanced/.test(o) && /add-all\s+ask\s+deny\s+preset balanced \(default\)\s+to only warn: \{"rules":\{"add-all":"warn"\}\}/.test(o)
+    && /config-edit\s+ask\s+deny\s+default\s+to only warn: \{"rules":\{"config-edit":"warn"\}\} in ~\/\.claude\/nine-lives\.json/.test(o)
+    && /in bypassPermissions \/ dontAsk an ask becomes: warn \(from user/.test(w);
+})(), cfgOut());
+clear();
+put(CFG, { bypass: { 'infra-delete': 'warn' }, rules: { 'rm-rf': 'off' } });
+check('bypass: a project file cannot set it', (() => { const r = pmr('bypassPermissions', 'kubectl delete pod x'); return r.d === 'deny' && /"bypass" is read only from ~\/\.claude\/nine-lives\.json/.test(r.reason); })());
+check('bypass: a floor rule a project lowered to ask is denied', pmr('bypassPermissions', 'rm -rf /etc/x').d === 'deny');
+clear();
+put(UCFG, { bypass: { 'add-all': 'off', nope: 'warn', 'rm-rf': 'warn' } });
+check('bypass: bad values, unknown rules and floor rules warn', (() => { const r = pmr('default', 'git add -A'); return r.d === 'ask' && /"add-all" is "off", must be one of warn, deny, ask/.test(r.reason) && /unknown rule "nope" ignored\. Valid rules: force-push, .*, config-edit/.test(r.reason) && /rm-rf is always denied/.test(r.reason); })());
+put(UCFG, { bypass: ['add-all'] });
+check('bypass: must be an object', /"bypass" must be an object/.test(pmr('default', 'git status').ctx));
+// unknown rule names list the valid ones
+put(UCFG, { rules: { 'force-pushh': 'off' } });
+check('unknown rule lists the valid names', (() => { const x = pmr('default', 'git status').ctx; return /unknown rule "force-pushh" ignored\. Valid rules: force-push, force-lease, .*injection, config-edit/.test(x); })());
+put(UCFG, { off: ['nope', 'config-edit'] });
+check('"off": unknown names and config-edit warn', (() => { const x = pmr('default', 'git status').ctx; return /"off": unknown rule "nope" ignored\. Valid: all, force-push/.test(x) && /"off" cannot switch off config-edit/.test(x); })());
+clear();
+check('NINE_LIVES_OFF: unknown names warn', /environment: "off": unknown rule "nope"/.test(pmr('default', 'git status', { NINE_LIVES_OFF: 'nope' }).ctx));
+// the 12 Dec ask log (and every other ask case) in bypass mode: 0 asks, with the full default config
+check('bypass replay: no 12 Dec command asks', [...REPLAY_1212, ...ASK_15, ...BASH_ASK, ...STILL_ASK, ...ASK.map((x) => x[1]), 'kubectl delete pod x', 'docker rm -f c1']
+  .every((cmd) => NOPROMPT.every((m) => pmr(m, cmd).d !== 'ask')));
+check('bypass replay: config writes only warn', [...ASK_15, ...BASH_ASK].every((cmd) => got(pmr('bypassPermissions', cmd, { NINE_LIVES_OFF: 'all' }), 'config-edit') === 'warn'));
+check('bypass replay: the Edit of the guard config only warns', got(run('edit', { permission_mode: 'bypassPermissions', tool_name: 'Edit', tool_input: { file_path: UCFG } }, R.feat, { NINE_LIVES_PRESET: '' }), 'config-edit') === 'warn');
+// log: a bypass warn is logged as warn, a bypass deny as deny
+const LB = path.join(tmp, 'bypasslog');
+fs.mkdirSync(path.join(LB, '.claude'), { recursive: true });
+pmr('bypassPermissions', 'git add -A', { HOME: LB }); pmr('bypassPermissions', 'kubectl delete pod x', { HOME: LB });
+check('log: bypass decisions are logged as warn / deny', (() => { const l = fs.readFileSync(path.join(LB, '.claude', 'nine-lives.log'), 'utf8').trim().split('\n').map((x) => JSON.parse(x)); return l.length === 2 && l[0].decision === 'warn' && l[1].decision === 'deny'; })());
+// stats: more than 5 asks of one rule on one day -> named, with the switch
+const SH = path.join(tmp, 'statshome');
+fs.mkdirSync(path.join(SH, '.claude'), { recursive: true });
+const day = new Date().toISOString();
+const ev = (rule, n, decision) => Array.from({ length: n }, () => JSON.stringify({ ts: day, rule, decision: decision || 'ask' })).join('\n');
+fs.writeFileSync(path.join(SH, '.claude', 'nine-lives.log'), [ev('infra-delete', 6), ev('merge-gate', 5), ev('config-edit', 7), ev('reset-hard', 9, 'deny')].join('\n') + '\n');
+const sso = cp.spawnSync('node', [GUARD, 'stats'], { encoding: 'utf8', env: { ...env, HOME: SH } }).stdout;
+check('stats: flags rules with more than 5 asks on a day and gives the switch', /Noisy rules \(more than 5 asks on one day\)/.test(sso)
+  && /infra-delete: 6 asks on \d{4}-\d\d-\d\d\. To only warn: \{"rules":\{"infra-delete":"warn"\}\} in \.claude\/nine-lives\.json/.test(sso)
+  && /config-edit: 7 asks on .*\{"rules":\{"config-edit":"warn"\}\} in ~\/\.claude\/nine-lives\.json$/m.test(sso) && !/merge-gate: \d+ asks/.test(sso) && !/reset-hard: \d+ asks/.test(sso), sso);
 
 // block log + stats (own HOME so the file starts empty)
 const LH = path.join(tmp, 'loghome');
