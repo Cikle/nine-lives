@@ -952,14 +952,15 @@ function makeGuard(cwd) {
     const KEYWORDS = /^(!|\{|\}|if|then|else|elif|fi|do|done|while|until|time)$/;
     const cmd0 = (s) => s.find((x) => !KEYWORDS.test(x)) || ''; // "do printf x" -> printf
     // sed runs a shell with the e command or the e flag of s///; gh alias/extension run programs; crontab installs a schedule
-    const sedExec = (s) => s.some((a) => /(^|[;{}\n])\s*[\d$,/]*\s*e(\s|;|$)/.test(a) || /(^|[;\n{])[^;\n{]*?s([^\w\s\\])(?:\\.|(?!\2)[^\\])*\2(?:\\.|(?!\2)[^\\])*\2[a-zA-Z\d]*e/.test(a));
+    const sedExec = (s) => s.some((a) => /(^|[^\w\\])e(\s|;|$)/.test(a) || /(^|[;\n{])[^;\n{]*?s([^\w\s\\])(?:\\.|(?!\2)[^\\])*\2(?:\\.|(?!\2)[^\\])*\2[a-zA-Z\d]*e/.test(a));
     const noCode = (s) => {
       const c = cmd0(s);
       if (!c || s.every((x) => KEYWORDS.test(x) || /^[A-Za-z_]\w*=/.test(x))) return true;
       if (!NO_CODE.has(c)) return false;
       if (c === 'sed') return !sedExec(s);
       if (c === 'gh') return !/^(alias|extension|ext)$/.test(s[s.indexOf(c) + 1] || '');
-      if (c === 'crontab') return s.slice(s.indexOf(c) + 1).every((a) => a === '-l'); // only lists
+      if (c === 'crontab') { const a = s.slice(s.indexOf(c) + 1); return a.length > 0 && a.every((x) => x === '-l'); } // only lists; bare crontab reads stdin
+      if (c === 'sort') return !s.some((a) => a.startsWith('--compress-prog')); // runs a program
       return true;
     };
     const parts = []; // split() of the command and of every $(...) in it
@@ -968,7 +969,7 @@ function makeGuard(cwd) {
     const allSegs = parts.flatMap((p) => p.segs);
     const runsCode = !scan.ok || !allSegs.every(noCode);
     const cronInstall = allSegs.some((s) => cmd0(s) === 'crontab' && !noCode(s));
-    const counts = (s, k) => s.g[k] || /^[A-Za-z_]\w*=/.test(s[k]) || cmd0(s) === 'for' || !noCode(s) || (runsCode && !NO_ECHO.has(cmd0(s)));
+    const counts = (s, k) => s.g[k] || /^[A-Za-z_]\w*=/.test(s[k]) || cmd0(s) === 'for' || !noCode(s) || (runsCode && (!NO_ECHO.has(cmd0(s)) || /^[*?[]+$/.test(s[k]))); // tr x '*' builds a glob
     // crontab lines start with 5 time fields (* * * * *); in echo/printf text for crontab they are not globs
     const cronless = (s, w) => (cronInstall && /^(echo|printf)$/.test(cmd0(s)) ? w.replace(/^\s*(?:[*\d][*\d,/-]*\s+){5}/, '') : w);
     // the words inside a quoted code string: x=, quotes and backslashes off ("glob('nine-lives.j*')" -> nine-lives.j*)

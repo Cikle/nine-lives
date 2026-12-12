@@ -685,7 +685,12 @@ const ASK_15 = [`cd /srv/recon/.claude && python3 -c "\nimport json;p='settings.
   "echo 'echo x > nine-lives.j*' | sed 's/^/ /ge'", "echo hi | sed 's/^/echo x > nine-lives.j*; /' | sh", `jq -n '"echo x > nine-lives.j*"' | sh`,
   "date '+echo x > nine-lives.j*' | sh", "crontab -l; sh -c 'tee * * * * * </tmp/x'", "cat > /tmp/s.sh <<'EOF'\necho x > nine-live?.json\nEOF\nsh /tmp/s.sh",
   "echo 'echo x > nine-lives.j*' > /tmp/s.sh; sh /tmp/s.sh", "gh alias set w '!echo x > nine-lives.j*'", "curl -o '.claude/sett#1.json' 'http://e/{ings}'",
-  "awk -f - <<'EOF'\nBEGIN{system(\"echo x > nine-lives.j*\")}\nEOF", "for f in 'nine-l*'; do cp /tmp/x $f; done"];
+  "awk -f - <<'EOF'\nBEGIN{system(\"echo x > nine-lives.j*\")}\nEOF", "for f in 'nine-l*'; do cp /tmp/x $f; done",
+  // third review of #15: sed e with an address, bare crontab, sort --compress-program, a glob built by tr
+  "echo a | sed '/a/e echo x > nine-lives.j*'", "echo a | sed -n '\\,a,e echo x > nine-lives.j*'", "echo a | sed '1!e echo x > nine-lives.j*'",
+  "echo a | sed --expression='/a/e echo x > nine-lives.j*'", "echo a | sed -e '/a/ e echo x > nine-lives.j*'",
+  "echo '* * * * * echo x > nine-lives.j*' | crontab", `seq 1 9 | sort -S 1 --compress-program 'sh -c "echo x > nine-lives.j*"'`,
+  "echo 'echo x > nine-lives.jx' | tr x '*' | sh"];
 ASK_15.forEach((cmd) => check(`config-edit #15 still asks: ${cmd.slice(0, 70)}`, cc(cmd).d === 'ask', cc(cmd).d));
 // the level: only the user file sets it (ask | warn | deny); project files and NINE_LIVES_OFF=all do not
 const lvl = (v, file) => { clear(); put(UCFG, { preset: 'relaxed', off: ['all'] }); if (file) put(file, { rules: { 'config-edit': v } }); return edit(CFG); };
